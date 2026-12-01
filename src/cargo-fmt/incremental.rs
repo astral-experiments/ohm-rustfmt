@@ -1,5 +1,5 @@
-use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -19,16 +19,16 @@ use super::{
     run_rustfmt_with_output, rustfmt_command,
 };
 
-const CACHE_VERSION: u32 = 19;
-const MODULE_MANIFEST_VERSION: u32 = 6;
+const CACHE_VERSION: u32 = 23;
+const MODULE_MANIFEST_VERSION: u32 = 8;
 const MODULE_MANIFEST_SCHEMA: &str = "ohm.rustfmt-files";
 const MODULE_MANIFEST_ENVIRONMENT: &str = "OHM_RUSTFMT_MODULE_MANIFEST";
 const CHANGED_MODULE_ENVIRONMENT: &str = "OHM_RUSTFMT_CHANGED_MODULE";
 const MODULE_TOPOLOGY_ENVIRONMENT: &str = "OHM_RUSTFMT_MODULE_TOPOLOGY";
 const MODULE_WRITE_ENVIRONMENT: &str = "OHM_RUSTFMT_ALLOW_MODULE_WRITE";
 const LEAF_CERTIFICATE_SCHEMA: &str = "ohm.rustfmt-leaf";
-const LEAF_CERTIFICATE_VERSION: u32 = 11;
-const LEAF_WRITE_CERTIFICATE_VERSION: u32 = 12;
+const LEAF_CERTIFICATE_VERSION: u32 = 13;
+const LEAF_WRITE_CERTIFICATE_VERSION: u32 = 14;
 const ENABLE_ENVIRONMENT: &str = "OHM_INCREMENTAL_FMT";
 const CACHE_ENVIRONMENT: &str = "OHM_INCREMENTAL_FMT_CACHE_DIR";
 const TRACE_ENVIRONMENT: &str = "OHM_INCREMENTAL_FMT_TRACE";
@@ -45,6 +45,8 @@ pub(super) struct Snapshot {
     invocation: String,
     configuration: BTreeMap<String, String>,
     packages: BTreeMap<String, PackageSnapshot>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    source_digests: BTreeMap<String, String>,
 }
 
 /// Associates each target with its parser-loaded sources and native resolution probes.
@@ -59,10 +61,27 @@ struct PackageSnapshot {
 /// Captures existence, symlink destination, and directory-sensitive module resolution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ProbeObservation {
-    canonical: Option<String>,
-    exists: bool,
-    is_directory: bool,
+enum ProbeObservation {
+    Missing,
+    File,
+    Directory,
+    FileAlias(String),
+    DirectoryAlias(String),
+}
+
+impl ProbeObservation {
+    /// The map key already stores an exact destination for a canonical probe.
+    fn canonical<'a>(&'a self, key: &'a str) -> Option<&'a str> {
+        match self {
+            Self::Missing => None,
+            Self::File | Self::Directory => Some(key),
+            Self::FileAlias(path) | Self::DirectoryAlias(path) => Some(path),
+        }
+    }
+
+    fn is_directory(&self) -> bool {
+        matches!(self, Self::Directory | Self::DirectoryAlias(_))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +97,8 @@ struct ModuleManifest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ModuleRoot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_digest: Option<String>,
     path: String,
     files: Vec<String>,
     leaves: BTreeMap<String, String>,
@@ -98,6 +119,7 @@ struct ModuleProbe {
 /// Complete native source and probe graphs returned by one or more formatter processes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Discovery {
+    source_digests: BTreeMap<String, String>,
     modules: ModuleGraph,
     leaves: LeafGraph,
     probes: ProbeGraph,
@@ -195,7 +217,7 @@ pub(super) fn format(
         }
     };
 
-    let mut changed_roots = plan.changed_targets();
+    let mut changed_roots = plan.changed_targets(arguments);
     if changed_roots.is_empty() {
         trace(&format!(
             "cache hit: {} unchanged packages",
@@ -219,6 +241,24 @@ pub(super) fn format(
         return run_rustfmt(targets, arguments, verbosity);
     }
 
+    // Preserve the piped stderr of an ordinary incremental check, even if stderr
+    // is a terminal. Replaying without a manifest would otherwise enable colors.
+    let replay_check = || {
+        run_rustfmt_with_output(
+            targets,
+            arguments,
+            verbosity,
+            RustfmtOutputMode::ForwardDiagnostics,
+            None,
+            None,
+        )
+        .map(|output| output.status)
+    };
+    let combined = changed_targets.len() < targets.len()
+        && plan
+            .previous
+            .as_ref()
+            .is_some_and(|previous| previous.configuration != plan.current.configuration);
     let changed_packages: BTreeSet<_> = changed_targets
         .iter()
         .map(|target| target.package_root.as_path())
@@ -260,7 +300,7 @@ pub(super) fn format(
         &changed_targets,
         arguments,
         verbosity,
-        if batch {
+        if batch || combined {
             RustfmtOutputMode::CaptureQuietly
         } else if partial_write {
             RustfmtOutputMode::DeferDiagnostics
@@ -271,6 +311,10 @@ pub(super) fn format(
         requested_modules.as_deref(),
     )?;
     if output.status != SUCCESS || output.emitted_diagnostics {
+        if combined {
+            trace("reformatting all targets after an unsuccessful partial check");
+            return replay_check();
+        }
         // Rustfmt can write through an alias before reporting a warning or error.
         // Only print the diagnostics of the run whose result we return.
         if partial_write && plan.current.skipped_source_changed(&changed_roots, None) {
@@ -333,6 +377,7 @@ pub(super) fn format(
         // Reuse the cached graph only after validating that the requested leaf
         // alone changed, a read-only pass proves it clean, and the full snapshot is stable.
         Discovery {
+            source_digests: BTreeMap::new(),
             modules: ModuleGraph::new(),
             leaves: LeafGraph::new(),
             probes: ProbeGraph::new(),
@@ -346,6 +391,10 @@ pub(super) fn format(
                 // a module shared with a target we left out of this invocation.
                 if partial_write && plan.current.skipped_source_changed(&changed_roots, None) {
                     return reformat_all();
+                }
+                if combined {
+                    trace("reformatting all targets without an authoritative partial check");
+                    return replay_check();
                 }
                 if changed_leaves.is_some() {
                     trace(&format!(
@@ -361,12 +410,8 @@ pub(super) fn format(
         }
     };
 
-    if !rewritten_leaf
-        && discovers_new_shared_owner(
-            &plan.current.module_graph(),
-            &discovered.modules,
-            &changed_roots,
-        )
+    let mut modules = plan.current.module_graph();
+    if !rewritten_leaf && discovers_new_shared_owner(&modules, &discovered.modules, &changed_roots)
     {
         trace("reformatting all targets after discovering a new shared module owner");
         changed_targets = targets.clone();
@@ -399,13 +444,12 @@ pub(super) fn format(
     }
 
     let unchanged = discovered.unchanged;
-    let mut modules = plan.current.module_graph();
     let mut leaves = plan.current.leaf_graph();
     let mut probes = plan.current.probe_graph();
     modules.extend(discovered.modules);
     leaves.extend(discovered.leaves);
     probes.extend(discovered.probes);
-    match Snapshot::capture(
+    let snapshot = Snapshot::capture(
         targets,
         arguments,
         manifest_path,
@@ -413,10 +457,29 @@ pub(super) fn format(
         &leaves,
         &probes,
         None,
-    ) {
+    );
+    // A skipped target may have changed while the formatter was running.
+    // Revalidate both the snapshot and the byte proofs before accepting a
+    // partial result across a Cargo configuration edit.
+    if combined
+        && changed_targets.len() < targets.len()
+        && !snapshot.as_ref().is_ok_and(|updated| {
+            plan.confirm_partial_check(updated, &changed_roots, arguments)
+                && updated.probe_graph() == probes
+                && updated.matches_source_inputs(&modules)
+        })
+    {
+        trace("reformatting all targets after a concurrent partial-check input change");
+        let status = replay_check()?;
+        if status == SUCCESS {
+            plan.discard_previous_graph();
+        }
+        return Ok(status);
+    }
+    match snapshot {
         Ok(updated)
             if plan.can_record(&updated, &changed_roots, check_only || unchanged)
-                && updated.probe_graph() == probes
+                && updated.matches_probes(&probes)
                 && (!rewritten_leaf
                     || plan.can_record_leaf_rewrite(
                         &updated,
@@ -436,6 +499,13 @@ pub(super) fn format(
                     trace("caching a clean read-only formatter pass without reverification");
                 } else {
                     trace("caching an unchanged formatter pass without reverification");
+                }
+                let mut updated = updated;
+                if arguments == ["--check"]
+                    && changed_targets == *targets
+                    && changed_leaves.is_none()
+                {
+                    updated.source_digests = discovered.source_digests;
                 }
                 if let Err(error) = write_cache(&plan.cache_path, &updated) {
                     trace(&format!("could not update the formatting cache: {error}"));
@@ -542,6 +612,9 @@ pub(super) fn format(
             match snapshot {
                 Ok(_) => trace("not caching files changed concurrently with formatting"),
                 Err(error) => trace(&format!("could not verify formatted files: {error}")),
+            }
+            if check_only {
+                plan.discard_previous_graph();
             }
             if rewritten_leaf {
                 return run_rustfmt(&changed_targets, arguments, verbosity);
@@ -715,13 +788,21 @@ fn discovers_new_shared_owner(
     discovered: &ModuleGraph,
     selected: &BTreeSet<&str>,
 ) -> bool {
+    // A complete formatting pass has no other owners to discover. For a
+    // partial pass, filter roots once instead of for every new file.
+    let unselected: Vec<_> = previous
+        .iter()
+        .filter(|(root, _)| !selected.contains(root.as_str()))
+        .map(|(_, files)| files)
+        .collect();
+    if unselected.is_empty() {
+        return false;
+    }
     discovered.iter().any(|(root, files)| {
         let old_files = previous.get(root);
         files.keys().any(|file| {
             !old_files.is_some_and(|previous| previous.contains_key(file))
-                && previous.iter().any(|(other_root, other_files)| {
-                    !selected.contains(other_root.as_str()) && other_files.contains_key(file)
-                })
+                && unselected.iter().any(|other| other.contains_key(file))
         })
     })
 }
@@ -748,6 +829,19 @@ fn verification_arguments(arguments: &[String]) -> Vec<String> {
 }
 
 impl Plan {
+    /// Removing a module declaration without deleting its file can make the old graph
+    /// disagree with every successful check. Keep the concurrent-edit guards, but let
+    /// the next check rediscover its inputs from scratch. The cache lock is still held.
+    fn discard_previous_graph(&self) {
+        if self.previous.is_some() {
+            if let Err(error) = fs::remove_file(&self.cache_path) {
+                trace(&format!(
+                    "could not discard the old formatting graph: {error}"
+                ));
+            }
+        }
+    }
+
     /// Restores a matching snapshot, falling back to root-only discovery if its graph vanished.
     fn prepare(
         targets: &BTreeSet<Target>,
@@ -801,7 +895,7 @@ impl Plan {
     }
 
     /// Expands invalidations transitively across targets that share parser-loaded files.
-    fn changed_targets(&self) -> BTreeSet<&str> {
+    fn changed_targets(&self, arguments: &[String]) -> BTreeSet<&str> {
         let all = || {
             self.current
                 .packages
@@ -815,7 +909,7 @@ impl Plan {
         };
         if previous.version != CACHE_VERSION
             || previous.invocation != self.current.invocation
-            || previous.configuration != self.current.configuration
+            || !previous.same_formatter_configuration(&self.current, arguments)
             || previous.packages.len() != self.current.packages.len()
         {
             return all();
@@ -839,8 +933,12 @@ impl Plan {
             })
             .collect();
 
+        if changed.is_empty() {
+            return changed;
+        }
+
         loop {
-            let shared_files: BTreeSet<_> = self
+            let shared_files: HashSet<_> = self
                 .current
                 .packages
                 .values()
@@ -871,6 +969,20 @@ impl Plan {
             }
             changed.extend(additional);
         }
+    }
+
+    fn confirm_partial_check(
+        &self,
+        updated: &Snapshot,
+        changed: &BTreeSet<&str>,
+        arguments: &[String],
+    ) -> bool {
+        updated.configuration == self.current.configuration
+            && self.can_record(updated, changed, true)
+            && self
+                .previous
+                .as_ref()
+                .is_some_and(|previous| previous.same_formatter_configuration(updated, arguments))
     }
 
     /// Selects verified direct leaves changed since the last clean invocation.
@@ -1028,6 +1140,107 @@ struct TargetGraph<'a, Paths> {
 }
 
 impl Snapshot {
+    fn source_digest(
+        sources: &BTreeMap<String, SourceFingerprint>,
+        buffer: &mut [u8; 65_536],
+    ) -> io::Result<String> {
+        let mut digest = Sha256::new();
+        for path in sources.keys() {
+            let mut source = blake3::Hasher::new();
+            // A regular module can be replaced after we capture its metadata.
+            // Do not wait for a FIFO writer while holding the snapshot lock.
+            let mut options = OpenOptions::new();
+            options.read(true);
+            #[cfg(unix)]
+            options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+            let mut file = options.open(path)?;
+            if !file.metadata()?.is_file() {
+                return Err(unsupported("the module is no longer a regular file"));
+            }
+            // Keep the wide reads of Hasher::update_reader without zeroing
+            // its 64 KiB buffer for every source. Only hash the bytes read.
+            loop {
+                match file.read(buffer) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        source.update(&buffer[..n]);
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+            digest.update(source.finalize().as_bytes());
+        }
+        Ok(format!("{:x}", digest.finalize()))
+    }
+
+    #[cfg(test)]
+    fn record_source_digests(&mut self) {
+        let mut buffer = [0; 65_536];
+        for package in self.packages.values() {
+            for (root, sources) in &package.targets {
+                if let Ok(digest) = Self::source_digest(sources, &mut buffer) {
+                    self.source_digests.insert(root.clone(), digest);
+                }
+            }
+        }
+    }
+
+    /// Cargo metadata is fresh and the invocation binds the effective targets and editions.
+    /// For combined Cargo and source edits, skip a target only with proof of the original
+    /// parser bytes. Never carry this proof forward from a partially checked snapshot.
+    fn same_formatter_configuration(&self, other: &Self, arguments: &[String]) -> bool {
+        if self.configuration == other.configuration {
+            return true;
+        }
+        if self.source_digests.is_empty()
+            || arguments != ["--check"]
+            || self.invocation != other.invocation
+            || self.configuration.len() != other.configuration.len()
+        {
+            return false;
+        }
+
+        for ((path, old), (other_path, new)) in self.configuration.iter().zip(&other.configuration)
+        {
+            if path != other_path {
+                return false;
+            }
+            if old == new {
+                continue;
+            }
+            if !matches!(
+                Path::new(path).file_name().and_then(|name| name.to_str()),
+                Some("Cargo.toml" | "Cargo.lock")
+            ) || !matches!(
+                (old.rsplit_once(':'), new.rsplit_once(':')),
+                (Some((a, _)), Some((b, _))) if a == b
+            ) {
+                return false;
+            }
+        }
+        if !other.packages.iter().any(|(name, package)| {
+            self.packages
+                .get(name)
+                .is_some_and(|old| old.targets != package.targets)
+        }) {
+            return false;
+        }
+        let mut buffer = [0; 65_536];
+        for (name, package) in &other.packages {
+            for (root, sources) in &package.targets {
+                let previous = self.packages.get(name).and_then(|p| p.targets.get(root));
+                if previous == Some(sources)
+                    && !Self::source_digest(sources, &mut buffer)
+                        .is_ok_and(|digest| self.source_digests.get(root) == Some(&digest))
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// Identifies the expected configuration for each file in rustfmt's argument
     /// order using the configuration files already captured in this snapshot.
     pub(super) fn configuration_digest(&self, files: &[&PathBuf], arguments: &[String]) -> String {
@@ -1112,8 +1325,8 @@ impl Snapshot {
         graph: impl Fn(&str, &str) -> TargetGraph<'a, Paths>,
     ) -> io::Result<Self> {
         let mut packages = BTreeMap::new();
-        let mut file_fingerprints = BTreeMap::new();
-        let mut observed_probes = BTreeMap::new();
+        let mut file_fingerprints = HashMap::new();
+        let mut observed_probes = HashMap::new();
         let mut configuration_directories = HashSet::new();
 
         for target in targets {
@@ -1132,27 +1345,26 @@ impl Snapshot {
                 .chain(root_only);
 
             configuration_directories.insert(target.package_root.as_path());
-            let mut sources = BTreeMap::new();
-            for path in paths {
-                let fingerprint = match file_fingerprints.entry(path.to_owned()) {
-                    Entry::Occupied(entry) => *entry.get(),
-                    Entry::Vacant(entry) => {
-                        let (_, metadata) = canonical_module_file(path)?;
-                        observed_probes.entry(path.to_owned()).or_insert_with(|| {
-                            ProbeObservation {
-                                canonical: Some(path.to_owned()),
-                                exists: true,
-                                is_directory: false,
-                            }
-                        });
-                        *entry.insert(SourceFingerprint::from_metadata(&metadata)?)
+            // Both graphs provide sorted keys. Collect the maps in bulk so we
+            // don't search a growing tree for each path with a common prefix.
+            let sources = paths
+                .map(|path| {
+                    let fingerprint = match file_fingerprints.entry(path) {
+                        Entry::Occupied(entry) => *entry.get(),
+                        Entry::Vacant(entry) => {
+                            let (_, metadata) = canonical_module_file(path)?;
+                            observed_probes
+                                .entry(path)
+                                .or_insert(ProbeObservation::File);
+                            *entry.insert(SourceFingerprint::from_metadata(&metadata)?)
+                        }
+                    };
+                    if let Some(parent) = Path::new(path).parent() {
+                        configuration_directories.insert(parent);
                     }
-                };
-                if let Some(parent) = Path::new(path).parent() {
-                    configuration_directories.insert(parent);
-                }
-                sources.insert(path.to_owned(), fingerprint);
-            }
+                    Ok((path.to_owned(), fingerprint))
+                })
+                .collect::<io::Result<BTreeMap<_, _>>>()?;
             if !sources.contains_key(target_path) {
                 return Err(unsupported(
                     "an authoritative module graph omits its target root",
@@ -1168,16 +1380,18 @@ impl Snapshot {
                 ));
             }
 
-            let mut target_probes = BTreeMap::new();
-            if let Some(expected) = graph.probes {
-                for path in expected.keys() {
-                    let observation = match observed_probes.entry(path.to_owned()) {
+            let target_probes = graph
+                .probes
+                .into_iter()
+                .flat_map(BTreeMap::keys)
+                .map(|path| {
+                    let observation = match observed_probes.entry(path.as_str()) {
                         Entry::Occupied(entry) => entry.into_mut(),
                         Entry::Vacant(entry) => entry.insert(observe_module_probe(path)?),
                     };
-                    target_probes.insert(path.to_owned(), observation.clone());
-                }
-            }
+                    Ok((path.to_owned(), observation.clone()))
+                })
+                .collect::<io::Result<BTreeMap<_, _>>>()?;
 
             let package = packages
                 .entry(package_path)
@@ -1215,6 +1429,7 @@ impl Snapshot {
         }
 
         Ok(Self {
+            source_digests: BTreeMap::new(),
             version: CACHE_VERSION,
             invocation: match invocation {
                 Some(invocation) => invocation.to_owned(),
@@ -1262,6 +1477,16 @@ impl Snapshot {
             .flat_map(|package| &package.targets)
             .map(|(target, sources)| (target.clone(), sources.clone()))
             .collect()
+    }
+
+    /// Compares the complete probe graph without copying each target's observations.
+    fn matches_probes(&self, probes: &ProbeGraph) -> bool {
+        let observed: BTreeMap<_, _> = self
+            .packages
+            .values()
+            .flat_map(|package| &package.probes)
+            .collect();
+        observed.into_iter().eq(probes)
     }
 
     fn probe_graph(&self) -> ProbeGraph {
@@ -1354,6 +1579,7 @@ fn read_module_manifests(paths: &[PathBuf], targets: &BTreeSet<Target>) -> io::R
         .collect::<io::Result<_>>()?;
     let mut roots = ModuleGraph::new();
     let mut leaf_roots = LeafGraph::new();
+    let mut source_digests = BTreeMap::new();
     let mut probe_roots = ProbeGraph::new();
     let mut unchanged = true;
     for path in paths {
@@ -1423,24 +1649,22 @@ fn read_module_manifests(paths: &[PathBuf], targets: &BTreeSet<Target>) -> io::R
             let mut observations = BTreeMap::new();
             let mut observed_dependencies = BTreeMap::new();
             for probe in root.probes {
-                let expected = ProbeObservation {
-                    canonical: probe.canonical,
-                    exists: probe.exists,
-                    is_directory: probe.is_directory,
-                };
-                if expected.exists != expected.canonical.is_some()
-                    || (!expected.exists && expected.is_directory)
+                if probe.exists != probe.canonical.is_some()
+                    || (!probe.exists && probe.is_directory)
                 {
                     return Err(unsupported(
                         "an authoritative source probe has inconsistent existence",
                     ));
                 }
-                if observe_module_probe(&probe.path)? != expected {
+                let observed = observe_module_probe(&probe.path)?;
+                if observed.canonical(&probe.path) != probe.canonical.as_deref()
+                    || observed.is_directory() != probe.is_directory
+                {
                     return Err(unsupported(
                         "an authoritative source probe changed during formatting",
                     ));
                 }
-                if let Some(canonical) = expected
+                if let Some(canonical) = probe
                     .canonical
                     .as_ref()
                     .filter(|path| dependencies.contains(*path))
@@ -1455,7 +1679,7 @@ fn read_module_manifests(paths: &[PathBuf], targets: &BTreeSet<Target>) -> io::R
                         return Err(unsupported("a source changed between parser probes"));
                     }
                 }
-                if observations.insert(probe.path, expected).is_some() {
+                if observations.insert(probe.path, observed).is_some() {
                     return Err(unsupported(
                         "the authoritative module manifest repeats a resolution probe",
                     ));
@@ -1468,6 +1692,12 @@ fn read_module_manifests(paths: &[PathBuf], targets: &BTreeSet<Target>) -> io::R
             }
             probe_roots.insert(root.path.clone(), observations);
             leaf_roots.insert(root.path.clone(), leaves);
+            if let Some(digest) = root.source_digest {
+                if !valid_topology_digest(&digest) {
+                    return Err(unsupported("invalid source digest"));
+                }
+                source_digests.insert(root.path.clone(), digest);
+            }
             roots.insert(root.path, observed_dependencies);
         }
     }
@@ -1479,6 +1709,7 @@ fn read_module_manifests(paths: &[PathBuf], targets: &BTreeSet<Target>) -> io::R
     }
 
     Ok(Discovery {
+        source_digests,
         modules: roots,
         leaves: leaf_roots,
         probes: probe_roots,
@@ -1518,25 +1749,22 @@ fn canonical_module_file(path: &str) -> io::Result<(PathBuf, fs::Metadata)> {
 }
 
 /// Replays native module lookup, preserving missing candidates, symlinks, and file kind.
-fn observe_module_probe(path: &str) -> io::Result<ProbeObservation> {
-    let path = Path::new(path);
+fn observe_module_probe(key: &str) -> io::Result<ProbeObservation> {
+    let path = Path::new(key);
     if !path.is_absolute() {
         return Err(unsupported("an authoritative source probe is not absolute"));
     }
-    // `Path::exists` is exactly `fs::metadata(path).is_ok()`. Retaining the
-    // metadata also records directory decisions without a second stat call.
-    let metadata = fs::metadata(path);
-    let exists = metadata.is_ok();
-    let is_directory = metadata.as_ref().is_ok_and(fs::Metadata::is_dir);
-    let canonical = if exists {
-        Some(path_string(&canonicalize(path)?)?)
-    } else {
-        None
+    // Path::exists is exactly fs::metadata(path).is_ok().
+    let Ok(metadata) = fs::metadata(path) else {
+        return Ok(ProbeObservation::Missing);
     };
-    Ok(ProbeObservation {
-        canonical,
-        exists,
-        is_directory,
+    let canonical = canonicalize(path)?;
+    // Compare the spelling, not Path equality (which normalizes components).
+    Ok(match (canonical.to_str() == Some(key), metadata.is_dir()) {
+        (true, false) => ProbeObservation::File,
+        (true, true) => ProbeObservation::Directory,
+        (false, false) => ProbeObservation::FileAlias(path_string(&canonical)?),
+        (false, true) => ProbeObservation::DirectoryAlias(path_string(&canonical)?),
     })
 }
 
@@ -1546,6 +1774,7 @@ fn collect_ancestor_configuration<'a>(
     visited: &mut HashSet<&'a Path>,
     configuration: &mut BTreeMap<String, String>,
 ) -> io::Result<()> {
+    let mut path = PathBuf::new();
     for ancestor in directory.ancestors() {
         if !visited.insert(ancestor) {
             break;
@@ -1560,7 +1789,9 @@ fn collect_ancestor_configuration<'a>(
             ".cargo/config",
             ".cargo/config.toml",
         ] {
-            collect_configuration_file(&ancestor.join(name), configuration)?;
+            ancestor.clone_into(&mut path);
+            path.push(name);
+            collect_configuration_file(&path, configuration)?;
         }
     }
 
@@ -1656,7 +1887,16 @@ fn collect_configuration_file(
     if !configuration.contains_key(&key) {
         let canonical_path = path.canonicalize()?;
         let canonical = path_string(&canonical_path)?;
-        let digest = hash_file_contents(&canonical_path)?;
+        // Like source files, lockfiles can be large. Hash their full contents
+        // with BLAKE3, keeping the SHA-256 identities shared with rustfmt for
+        // formatter settings. The prefix invalidates older SHA-256 lock entries.
+        let digest = if path.file_name().is_some_and(|name| name == "Cargo.lock") {
+            let mut digest = blake3::Hasher::new();
+            digest.update_reader(File::open(&canonical_path)?)?;
+            format!("blake3-{}", digest.finalize())
+        } else {
+            hash_file_contents(&canonical_path)?
+        };
         configuration.insert(key, format!("{canonical}:{digest}"));
     }
     Ok(true)
@@ -1726,7 +1966,16 @@ fn trusted_formatter() -> io::Result<(PathBuf, PathBuf)> {
         ));
     }
 
-    let path = PathBuf::from(rustfmt_command().get_program()).canonicalize()?;
+    let command = rustfmt_command();
+    let program = Path::new(command.get_program());
+    // A bare RUSTFMT name is looked up on PATH when spawning the child.
+    // Canonicalizing it here would instead trust a file in the working directory.
+    if !program.is_absolute() {
+        return Err(unsupported(
+            "a relative rustfmt executable cannot be cached safely",
+        ));
+    }
+    let path = program.canonicalize()?;
     let expected_formatter = if cfg!(windows) {
         "rustfmt.exe"
     } else {
@@ -2207,11 +2456,14 @@ mod tests {
             }),
             modified_nanoseconds: 0,
             permissions_mode: 0o644,
+            file_id: (0, 0),
+            changed: None,
         }
     }
 
     fn snapshot(files: &[(&str, &[(&str, &str)])]) -> Snapshot {
         Snapshot {
+            source_digests: BTreeMap::new(),
             version: CACHE_VERSION,
             invocation: String::from("formatter-and-arguments"),
             configuration: BTreeMap::from([(
@@ -2282,6 +2534,55 @@ mod tests {
         fs::write(&unrelated, "shared data").unwrap();
         fs::hard_link(&unrelated, &lock).unwrap();
         assert!(lock_cache_file(&lock).is_err());
+    }
+
+    #[test]
+    fn source_digest_hashes_only_the_bytes_read_from_each_file() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut sources = BTreeMap::new();
+        let mut expected = Sha256::new();
+        for (index, size) in [65_536, 1, 131_073, 0, 65_535].into_iter().enumerate() {
+            let path = directory.path().join(format!("{index}.rs"));
+            let bytes = vec![index as u8 + 1; size];
+            fs::write(&path, &bytes)?;
+            sources.insert(
+                path_string(&path)?,
+                SourceFingerprint::from_metadata(&fs::metadata(path)?)?,
+            );
+            expected.update(blake3::hash(&bytes).as_bytes());
+        }
+        assert_eq!(
+            Snapshot::source_digest(&sources, &mut [0xff; 65_536])?,
+            format!("{:x}", expected.finalize()),
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn source_digest_rejects_a_module_replaced_by_a_fifo() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("child.rs");
+        fs::write(&path, "")?;
+        let fingerprint = SourceFingerprint::from_metadata(&fs::metadata(&path)?)?;
+        let sources = BTreeMap::from([(path_string(&path)?, fingerprint)]);
+        fs::remove_file(&path)?;
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&path)
+                .status()?
+                .success()
+        );
+
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(Snapshot::source_digest(&sources, &mut [0; 65_536]));
+        });
+        let result = receive
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("source digest blocked without a FIFO writer");
+        assert!(result.is_err());
+        Ok(())
     }
 
     #[cfg(unix)]
@@ -2367,10 +2668,10 @@ mod tests {
                 .ok()
                 .map(|m| SourceFingerprint::from_metadata(&m))
                 .transpose()?,
+            canonical: observation.canonical(&path).map(str::to_owned),
+            exists: observation != ProbeObservation::Missing,
+            is_directory: observation.is_directory(),
             path,
-            canonical: observation.canonical,
-            exists: observation.exists,
-            is_directory: observation.is_directory,
         })
     }
 
@@ -2446,8 +2747,29 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
-    fn restored_timestamps_share_ruffs_documented_metadata_trust_boundary() -> io::Result<()> {
+    fn different_files_with_equal_timestamps_keep_distinct_cache_identities() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let identify = |name, code: &str| -> io::Result<_> {
+            let path = directory.path().join(name);
+            fs::write(&path, code)?;
+            let mut source = SourceFingerprint::from_metadata(&fs::metadata(&path)?)?;
+            // Simulate extraction with the same mtime in one filesystem clock tick.
+            source.modified_seconds = 0;
+            source.modified_nanoseconds = 0;
+            source.changed = None;
+            let stored = serde_json::to_vec(&source)?;
+            let restored = serde_json::from_slice::<SourceFingerprint>(&stored)?;
+            assert_eq!(source, restored);
+            Ok(restored)
+        };
+        assert_ne!(identify("a", "fn x() {}")?, identify("b", "fn x( ){}")?);
+        Ok(())
+    }
+
+    #[test]
+    fn restoring_mtime_preserves_any_change_time_difference() -> io::Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("source.rs");
         let timestamp = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
@@ -2456,16 +2778,32 @@ mod tests {
             .write(true)
             .open(&path)?
             .set_times(fs::FileTimes::new().set_modified(timestamp))?;
-        let before = SourceFingerprint::from_metadata(&fs::metadata(&path)?)?;
+        let before_meta = fs::metadata(&path)?;
+        let before = SourceFingerprint::from_metadata(&before_meta)?;
 
-        fs::write(&path, "pub fn deliberately_restored() {}\n")?;
+        fs::write(&path, "pub fn other() {}\n")?;
         OpenOptions::new()
             .write(true)
             .open(&path)?
             .set_times(fs::FileTimes::new().set_modified(timestamp))?;
-        let after = SourceFingerprint::from_metadata(&fs::metadata(&path)?)?;
+        let after_meta = fs::metadata(&path)?;
+        let after = SourceFingerprint::from_metadata(&after_meta)?;
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                before == after,
+                (before_meta.ctime(), before_meta.ctime_nsec())
+                    == (after_meta.ctime(), after_meta.ctime_nsec())
+            );
+        }
+        #[cfg(not(unix))]
         assert_eq!(before, after);
+        for value in [before, after] {
+            let encoded = serde_json::to_vec(&value)?;
+            assert_eq!(value, serde_json::from_slice(&encoded)?);
+        }
         Ok(())
     }
 
@@ -2474,7 +2812,7 @@ mod tests {
         let current = snapshot(&[("/workspace/first", &[("src/lib.rs", "formatted")])]);
         let plan = plan(Some(current.clone()), current);
 
-        assert!(plan.changed_targets().is_empty());
+        assert!(plan.changed_targets(&[]).is_empty());
     }
 
     #[test]
@@ -2652,14 +2990,7 @@ mod tests {
                         .probes
                         .get_mut(root)
                         .unwrap()
-                        .insert(
-                            "/new/module.rs".to_owned(),
-                            ProbeObservation {
-                                canonical: None,
-                                exists: false,
-                                is_directory: false,
-                            },
-                        );
+                        .insert("/new/module.rs".to_owned(), ProbeObservation::Missing);
                 }
                 "topology" => {
                     concurrent
@@ -2704,7 +3035,7 @@ mod tests {
         let plan = plan(Some(previous), current);
 
         assert_eq!(
-            plan.changed_targets(),
+            plan.changed_targets(&[]),
             BTreeSet::from(["/workspace/first/src/lib.rs"])
         );
     }
@@ -2726,7 +3057,7 @@ mod tests {
         let plan = plan(Some(previous), current);
 
         assert_eq!(
-            plan.changed_leaves(&plan.changed_targets()),
+            plan.changed_leaves(&plan.changed_targets(&[])),
             Some(vec![ChangedLeaf {
                 root: String::from("/workspace/first/src/lib.rs"),
                 path: String::from(leaf),
@@ -2769,7 +3100,7 @@ mod tests {
         let plan = plan(Some(previous), current);
 
         assert_eq!(
-            plan.changed_leaves(&plan.changed_targets()),
+            plan.changed_leaves(&plan.changed_targets(&[])),
             Some(vec![
                 ChangedLeaf {
                     root: String::from("/workspace/first/src/lib.rs"),
@@ -2859,7 +3190,7 @@ mod tests {
             authorize_leaf(&mut current, package, leaf);
         }
         let plan = plan(Some(previous), current);
-        assert!(plan.changed_leaves(&plan.changed_targets()).is_none());
+        assert!(plan.changed_leaves(&plan.changed_targets(&[])).is_none());
     }
 
     #[test]
@@ -2889,7 +3220,7 @@ mod tests {
         let plan = plan(Some(previous), current);
 
         assert_eq!(
-            plan.changed_targets(),
+            plan.changed_targets(&[]),
             BTreeSet::from([
                 "/workspace/first/src/lib.rs",
                 "/workspace/second/src/lib.rs"
@@ -2904,11 +3235,7 @@ mod tests {
             if let Some(probes) = package.probes.get_mut("/workspace/first/src/lib.rs") {
                 probes.insert(
                     String::from("/workspace/first/src/nested/mod.rs"),
-                    ProbeObservation {
-                        canonical: None,
-                        exists: false,
-                        is_directory: false,
-                    },
+                    ProbeObservation::Missing,
                 );
             }
         }
@@ -2917,18 +3244,14 @@ mod tests {
             if let Some(probes) = package.probes.get_mut("/workspace/first/src/lib.rs") {
                 probes.insert(
                     String::from("/workspace/first/src/nested/mod.rs"),
-                    ProbeObservation {
-                        canonical: Some(String::from("/workspace/first/src/nested/mod.rs")),
-                        exists: true,
-                        is_directory: false,
-                    },
+                    ProbeObservation::File,
                 );
             }
         }
 
         let plan = plan(Some(previous), current);
         assert_eq!(
-            plan.changed_targets(),
+            plan.changed_targets(&[]),
             BTreeSet::from(["/workspace/first/src/lib.rs"])
         );
     }
@@ -2940,11 +3263,7 @@ mod tests {
             if let Some(probes) = package.probes.get_mut("/workspace/first/src/lib.rs") {
                 probes.insert(
                     String::from("/workspace/first/src/linked.rs"),
-                    ProbeObservation {
-                        canonical: Some(String::from("/workspace/shared/old.rs")),
-                        exists: true,
-                        is_directory: false,
-                    },
+                    ProbeObservation::FileAlias(String::from("/workspace/shared/old.rs")),
                 );
             }
         }
@@ -2953,18 +3272,14 @@ mod tests {
             if let Some(probes) = package.probes.get_mut("/workspace/first/src/lib.rs") {
                 probes.insert(
                     String::from("/workspace/first/src/linked.rs"),
-                    ProbeObservation {
-                        canonical: Some(String::from("/workspace/shared/new.rs")),
-                        exists: true,
-                        is_directory: false,
-                    },
+                    ProbeObservation::FileAlias(String::from("/workspace/shared/new.rs")),
                 );
             }
         }
 
         let plan = plan(Some(previous), current);
         assert_eq!(
-            plan.changed_targets(),
+            plan.changed_targets(&[]),
             BTreeSet::from(["/workspace/first/src/lib.rs"])
         );
     }
@@ -2976,30 +3291,21 @@ mod tests {
         let logical = String::from("/workspace/first/src/nested/mod.rs");
         let expected = ProbeGraph::from([(
             root.clone(),
-            BTreeMap::from([(
-                logical.clone(),
-                ProbeObservation {
-                    canonical: None,
-                    exists: false,
-                    is_directory: false,
-                },
-            )]),
+            BTreeMap::from([(logical.clone(), ProbeObservation::Missing)]),
         )]);
         if let Some(package) = snapshot.packages.get_mut("/workspace/first") {
             package.probes.insert(
                 root,
-                BTreeMap::from([(
-                    logical.clone(),
-                    ProbeObservation {
-                        canonical: Some(logical),
-                        exists: true,
-                        is_directory: false,
-                    },
-                )]),
+                BTreeMap::from([(logical.clone(), ProbeObservation::File)]),
             );
         }
 
-        assert_ne!(snapshot.probe_graph(), expected);
+        assert!(!snapshot.matches_probes(&expected));
+        assert!(!snapshot.matches_probes(&ProbeGraph::new()));
+        let mut observed = snapshot.probe_graph();
+        assert!(snapshot.matches_probes(&observed));
+        observed.insert(String::from("/workspace/other.rs"), BTreeMap::new());
+        assert!(!snapshot.matches_probes(&observed));
     }
 
     #[test]
@@ -3011,6 +3317,7 @@ mod tests {
             &[("src/lib.rs", "root"), ("src/nested.rs", "module")],
         )]);
         let mut discovery = Discovery {
+            source_digests: BTreeMap::new(),
             modules: checked.module_graph(),
             leaves: checked.leaf_graph(),
             probes: checked.probe_graph(),
@@ -3037,11 +3344,7 @@ mod tests {
 
         discovery.probes.get_mut(root).unwrap().insert(
             String::from("/workspace/first/src/replacement.rs"),
-            ProbeObservation {
-                canonical: None,
-                exists: false,
-                is_directory: false,
-            },
+            ProbeObservation::Missing,
         );
         assert!(!discovery_matches(&discovery, &checked));
     }
@@ -3085,7 +3388,7 @@ mod tests {
 
         let plan = plan(Some(previous), current);
         assert_eq!(
-            plan.changed_targets(),
+            plan.changed_targets(&[]),
             BTreeSet::from([
                 "/workspace/first/src/lib.rs",
                 "/workspace/second/src/lib.rs",
@@ -3118,6 +3421,12 @@ mod tests {
             &discovered,
             &BTreeSet::from(["/workspace/first/src/lib.rs"]),
         ));
+        // Equal counts alone do not establish that every old root is selected.
+        assert!(discovers_new_shared_owner(
+            &previous,
+            &discovered,
+            &BTreeSet::from(["/workspace/first/src/lib.rs", "/workspace/third/src/lib.rs",]),
+        ));
         assert!(!discovers_new_shared_owner(
             &previous,
             &discovered,
@@ -3139,13 +3448,104 @@ mod tests {
         let deletion = plan(Some(added), previous);
 
         assert_eq!(
-            addition.changed_targets(),
+            addition.changed_targets(&[]),
             BTreeSet::from(["/workspace/first/src/lib.rs"])
         );
         assert_eq!(
-            deletion.changed_targets(),
+            deletion.changed_targets(&[]),
             BTreeSet::from(["/workspace/first/src/lib.rs"])
         );
+    }
+
+    #[test]
+    fn lock_fingerprints_distinguish_edits_and_older_snapshots() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let lock = dir.path().join("Cargo.lock");
+        let identity = || -> io::Result<String> {
+            let mut captured = BTreeMap::new();
+            assert!(collect_configuration_file(&lock, &mut captured)?);
+            Ok(captured.into_values().next().unwrap())
+        };
+        fs::write(&lock, "version = 3")?;
+        let original = identity()?;
+        let canonical = path_string(&lock.canonicalize()?)?;
+        let old = format!("{canonical}:{}", hash_file_contents(&lock)?);
+        assert_ne!(original, old);
+        assert_eq!(original.rsplit_once(':').unwrap().0, canonical);
+        fs::write(&lock, "version = 4")?;
+        assert_ne!(identity()?, original);
+        fs::write(&lock, "version = 3")?;
+        assert_eq!(identity()?, original);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_input_edits_can_preserve_disjoint_read_only_formatter_targets() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().to_str().unwrap();
+        let source = dir.path().join("lib.rs");
+        fs::write(&source, "")?;
+        let second = dir.path().join("second");
+        fs::create_dir(&second)?;
+        let other = second.to_str().unwrap();
+        fs::write(second.join("lib.rs"), "")?;
+        let mut old = snapshot(&[
+            (root, &[("lib.rs", "unchanged")]),
+            (other, &[("lib.rs", "unchanged")]),
+        ]);
+        let mut new = old.clone();
+        for name in ["Cargo.lock", "Cargo.toml"] {
+            let path = format!("{root}/{name}");
+            fs::write(&path, "")?;
+            old.configuration.insert(path.clone(), format!("{path}:1"));
+            new.configuration.insert(path.clone(), format!("{path}:2"));
+        }
+        let check = [String::from("--check")];
+        let mut plan = plan(Some(old), new);
+        assert_eq!(plan.changed_targets(&check).len(), 2);
+        plan.previous.as_mut().unwrap().record_source_digests();
+        assert_eq!(plan.changed_targets(&check).len(), 2);
+        let edited = plan.current.packages.get_mut(other).unwrap();
+        *edited
+            .targets
+            .values_mut()
+            .next()
+            .unwrap()
+            .values_mut()
+            .next()
+            .unwrap() = fingerprint("edited");
+        assert_eq!(plan.changed_targets(&check).len(), 1);
+        // Model a skipped input changed after selection without changing its
+        // metadata fingerprint. Reject the entire partial result.
+        let changed = plan.changed_targets(&check);
+        assert!(plan.confirm_partial_check(&plan.current, &changed, &check));
+        fs::write(&source, "fn f( ){}")?;
+        assert!(!plan.confirm_partial_check(&plan.current, &changed, &check));
+        fs::write(&source, "")?;
+        assert_eq!(plan.changed_targets(&[]).len(), 2);
+        assert_eq!(
+            plan.changed_targets(&["--check".into(), "--config-path=Cargo.lock".into()])
+                .len(),
+            2
+        );
+        plan.current.invocation.push('!');
+        assert_eq!(plan.changed_targets(&check).len(), 2);
+        plan.current.invocation.pop();
+
+        let lock = format!("{root}/Cargo.lock");
+        plan.current
+            .configuration
+            .insert(lock.clone(), "other:2".into());
+        assert_eq!(plan.changed_targets(&check).len(), 2);
+        plan.current
+            .configuration
+            .insert(lock.clone(), format!("{lock}:2"));
+        fs::remove_file(&lock)?;
+        fs::hard_link(&source, &lock)?;
+        fs::write(&lock, "fn f( ){}")?;
+        assert_eq!(plan.changed_targets(&check).len(), 2);
+        Ok(())
     }
 
     #[test]
@@ -3162,7 +3562,7 @@ mod tests {
         let plan = plan(Some(previous), current);
 
         assert_eq!(
-            plan.changed_targets(),
+            plan.changed_targets(&[]),
             BTreeSet::from([
                 "/workspace/first/src/lib.rs",
                 "/workspace/second/src/lib.rs"
@@ -3751,6 +4151,7 @@ mod tests {
                 version: MODULE_MANIFEST_VERSION,
                 unchanged: true,
                 roots: vec![ModuleRoot {
+                    source_digest: None,
                     path: path_string(&root)?,
                     files: vec![path_string(&root)?, path_string(&generated)?],
                     leaves: BTreeMap::from([(path_string(&generated)?, format!("{:064x}", 1))]),
@@ -3812,6 +4213,7 @@ mod tests {
                 version: MODULE_MANIFEST_VERSION,
                 unchanged: true,
                 roots: vec![ModuleRoot {
+                    source_digest: None,
                     path: path_string(&root)?,
                     files: vec![],
                     leaves: BTreeMap::new(),
@@ -3863,6 +4265,7 @@ mod tests {
                 version: MODULE_MANIFEST_VERSION,
                 unchanged: true,
                 roots: vec![ModuleRoot {
+                    source_digest: None,
                     path: root_path.clone(),
                     files: vec![root_path.clone(), root_path.clone()],
                     leaves: BTreeMap::new(),
@@ -3881,6 +4284,7 @@ mod tests {
                 version: MODULE_MANIFEST_VERSION,
                 unchanged: true,
                 roots: vec![ModuleRoot {
+                    source_digest: None,
                     path: root_path.clone(),
                     files: vec![root_path.clone()],
                     leaves: BTreeMap::new(),
@@ -3893,6 +4297,7 @@ mod tests {
 
         let duplicate_roots = package.join("duplicate-roots.json");
         let record = ModuleRoot {
+            source_digest: None,
             path: root_path.clone(),
             files: vec![root_path.clone()],
             leaves: BTreeMap::new(),
@@ -3918,6 +4323,7 @@ mod tests {
                 version: MODULE_MANIFEST_VERSION,
                 unchanged: true,
                 roots: vec![ModuleRoot {
+                    source_digest: None,
                     path: path_string(&root)?,
                     files: vec![path_string(&root)?],
                     leaves: BTreeMap::new(),
@@ -3945,6 +4351,7 @@ mod tests {
                 version: MODULE_MANIFEST_VERSION,
                 unchanged: true,
                 roots: vec![ModuleRoot {
+                    source_digest: None,
                     path: path_string(&root)?,
                     files: vec![String::from("lib.rs")],
                     leaves: BTreeMap::new(),
@@ -3974,6 +4381,7 @@ mod tests {
                 version: MODULE_MANIFEST_VERSION,
                 unchanged: true,
                 roots: vec![ModuleRoot {
+                    source_digest: None,
                     path: path_string(&root)?,
                     files: vec![path_string(&root)?, path_string(&module)?],
                     leaves: BTreeMap::new(),
@@ -4002,6 +4410,7 @@ mod tests {
                 version: MODULE_MANIFEST_VERSION,
                 unchanged: true,
                 roots: vec![ModuleRoot {
+                    source_digest: None,
                     path: path_string(&root)?,
                     files: vec![path_string(&root)?],
                     leaves: BTreeMap::new(),
@@ -4047,20 +4456,29 @@ mod tests {
             expected.insert(alias.clone(), observe_module_probe(&alias)?);
         }
 
-        let targets = BTreeSet::from([target(&root, &package)]);
+        let targets = BTreeSet::from([target(&root, &package), target(&module, &package)]);
         let snapshot = Snapshot::capture(
             &targets,
             &[],
             None,
-            &ModuleGraph::from([(
-                root_path.clone(),
-                BTreeMap::from([
-                    (root_path.clone(), fingerprint("root")),
-                    (module_path.clone(), fingerprint("module")),
-                ]),
-            )]),
+            &ModuleGraph::from([
+                (
+                    root_path.clone(),
+                    BTreeMap::from([
+                        (root_path.clone(), fingerprint("root")),
+                        (module_path.clone(), fingerprint("module")),
+                    ]),
+                ),
+                (
+                    module_path.clone(),
+                    BTreeMap::from([(module_path.clone(), fingerprint("module"))]),
+                ),
+            ]),
             &LeafGraph::new(),
-            &ProbeGraph::from([(root_path.clone(), expected.clone())]),
+            &ProbeGraph::from([
+                (root_path.clone(), expected.clone()),
+                (module_path.clone(), expected.clone()),
+            ]),
             Some("canonical-source-probes"),
         )?;
 
@@ -4100,8 +4518,39 @@ mod tests {
             snapshot.packages[&package_path].targets[&root_path][&module_path],
         );
         assert!(
-            refreshed.packages[&package_path].probes[&root_path][&path_string(&missing)?].exists
+            refreshed.packages[&package_path].probes[&root_path][&path_string(&missing)?]
+                != ProbeObservation::Missing
         );
+        for captured in [&snapshot, &refreshed] {
+            let package = &captured.packages[&package_path];
+            assert_eq!(package.probes[&root_path], package.probes[&module_path]);
+            assert_eq!(
+                package.targets[&root_path][&module_path],
+                package.targets[&module_path][&module_path]
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn noncanonical_spelling_survives_probe_round_trip() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().canonicalize()?;
+        fs::write(path.join("leaf.rs"), "")?;
+        for suffix in ["/.", "/./leaf.rs", "/leaf.rs", "", "/missing"] {
+            let key = format!("{}{suffix}", path_string(&path)?);
+            let observed = observe_module_probe(&key)?;
+            let json = serde_json::to_vec(&observed)?;
+            let stored: ProbeObservation = serde_json::from_slice(&json)?;
+            let destination = Path::new(&key).canonicalize().ok();
+            assert_eq!(
+                stored.canonical(&key),
+                destination.as_ref().and_then(|p| p.to_str())
+            );
+            assert_eq!(stored.is_directory(), Path::new(&key).is_dir());
+            assert_eq!(observed, stored);
+        }
         Ok(())
     }
 
@@ -4113,19 +4562,11 @@ mod tests {
 
         assert_eq!(
             observe_module_probe(&path_string(&existing)?)?,
-            ProbeObservation {
-                canonical: Some(path_string(&existing)?),
-                exists: true,
-                is_directory: true,
-            }
+            ProbeObservation::Directory
         );
         assert_eq!(
             observe_module_probe(&path_string(&missing)?)?,
-            ProbeObservation {
-                canonical: None,
-                exists: false,
-                is_directory: false,
-            }
+            ProbeObservation::Missing
         );
         Ok(())
     }
@@ -4148,8 +4589,11 @@ mod tests {
         let second = observe_module_probe(&path_string(&logical)?)?;
 
         assert_ne!(first, second);
-        assert_eq!(first.canonical, Some(path_string(&original)?));
-        assert_eq!(second.canonical, Some(path_string(&replacement)?));
+        assert_eq!(first, ProbeObservation::FileAlias(path_string(&original)?));
+        assert_eq!(
+            second,
+            ProbeObservation::FileAlias(path_string(&replacement)?)
+        );
         Ok(())
     }
 
@@ -4164,9 +4608,8 @@ mod tests {
         fs::write(&candidate, "pub fn nested() {}")?;
         let second = observe_module_probe(&path_string(&candidate)?)?;
 
-        assert!(!first.exists);
-        assert!(second.exists);
-        assert_ne!(first, second);
+        assert_eq!(first, ProbeObservation::Missing);
+        assert_eq!(second, ProbeObservation::File);
         Ok(())
     }
 
@@ -4182,12 +4625,8 @@ mod tests {
         fs::create_dir(&candidate)?;
         let second = observe_module_probe(&path_string(&candidate)?)?;
 
-        assert!(first.exists);
-        assert!(second.exists);
-        assert_eq!(first.canonical, second.canonical);
-        assert!(!first.is_directory);
-        assert!(second.is_directory);
-        assert_ne!(first, second);
+        assert_eq!(first, ProbeObservation::File);
+        assert_eq!(second, ProbeObservation::Directory);
         Ok(())
     }
 
