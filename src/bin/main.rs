@@ -10,7 +10,7 @@ use tracing_subscriber::EnvFilter;
 
 use std::collections::HashMap;
 use std::env;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, Read, Write, stdout};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -24,6 +24,8 @@ use crate::rustfmt::{
 
 const BUG_REPORT_URL: &str = "https://github.com/rust-lang/rustfmt/issues/new?labels=bug";
 const MODULE_MANIFEST_ENVIRONMENT: &str = "OHM_RUSTFMT_MODULE_MANIFEST";
+const CHANGED_MODULE_ENVIRONMENT: &str = "OHM_RUSTFMT_CHANGED_MODULE";
+const MODULE_TOPOLOGY_ENVIRONMENT: &str = "OHM_RUSTFMT_MODULE_TOPOLOGY";
 
 // N.B. these crates are loaded from the sysroot, so they need extern crate.
 extern crate rustc_driver;
@@ -341,6 +343,20 @@ fn format(
     let mut session = Session::new(config, Some(out));
     let module_manifest = env::var_os(MODULE_MANIFEST_ENVIRONMENT).map(PathBuf::from);
     let expected_roots = module_manifest.as_ref().map(|_| files.clone());
+    let changed_modules = module_manifest
+        .as_ref()
+        .filter(|_| files.len() == 1)
+        .and_then(|_| {
+            let paths = env::var_os(CHANGED_MODULE_ENVIRONMENT)?;
+            let topologies = env::var(MODULE_TOPOLOGY_ENVIRONMENT).ok()?;
+            let paths = env::split_paths(&paths).collect::<Vec<_>>();
+            let topologies = topologies.split(',').map(String::from).collect::<Vec<_>>();
+            if paths.is_empty() || paths.len() != topologies.len() {
+                return None;
+            }
+            Some(paths.into_iter().zip(topologies).collect::<Vec<_>>())
+        });
+    let mut certified_leaves = None;
     if module_manifest.is_some() {
         session.enable_module_graph();
     }
@@ -367,11 +383,11 @@ fn format(
                     }
                 }
 
-                session.override_config(local_config, |sess| {
-                    format_and_emit_report(sess, Input::File(file))
+                certified_leaves = session.override_config(local_config, |session| {
+                    format_targets(session, file, changed_modules.as_deref())
                 });
             } else {
-                format_and_emit_report(&mut session, Input::File(file));
+                certified_leaves = format_targets(&mut session, file, changed_modules.as_deref());
             }
         }
     }
@@ -397,15 +413,96 @@ fn format(
         // formatting. They must never change rustfmt's diagnostics or status.
         // Some macro rewrites intentionally fail silently without affecting
         // rustfmt's successful public exit status.
-        let _ = session.write_module_manifest(&path, &roots);
+        if let Some(leaves) = certified_leaves {
+            if let Some((root, _, _)) = leaves.first() {
+                let modules = leaves
+                    .iter()
+                    .map(|(_, leaf, topology)| (leaf.clone(), topology.clone()))
+                    .collect::<Vec<_>>();
+                let _ = session.write_leaf_certificates(&path, root, &modules);
+            }
+        } else {
+            let _ = session.write_module_manifest(&path, &roots);
+        }
     }
     Ok(exit_code)
+}
+
+/// Formats every certified direct child without silently authorizing an uncertified sibling.
+fn format_targets<T: Write>(
+    session: &mut Session<'_, T>,
+    root: PathBuf,
+    modules: Option<&[(PathBuf, String)]>,
+) -> Option<Vec<(PathBuf, PathBuf, String)>> {
+    let Some(modules) = modules else {
+        format_target(session, root, None);
+        return None;
+    };
+
+    let mut certified = Vec::with_capacity(modules.len());
+    for (module, topology) in modules {
+        certified.push(format_target(
+            session,
+            root.clone(),
+            Some((module, topology)),
+        )?);
+    }
+    Some(certified)
+}
+
+/// Falls back before modifying files whenever a requested leaf loses its root context.
+fn format_target<T: Write>(
+    session: &mut Session<'_, T>,
+    root: PathBuf,
+    changed_module: Option<(&Path, &str)>,
+) -> Option<(PathBuf, PathBuf, String)> {
+    let Some((leaf, topology)) = changed_module else {
+        format_and_emit_report(session, Input::File(root));
+        return None;
+    };
+    let original = fs::read(leaf).ok();
+
+    match session.format_module(&root, leaf, topology) {
+        Ok(Some(report)) => {
+            let has_warnings = report.has_warnings();
+            let unchanged = original.is_some_and(|original| {
+                fs::read(leaf).is_ok_and(|formatted| formatted == original)
+            });
+            if !has_warnings && session.has_no_visible_errors() && unchanged {
+                return Some((root, leaf.to_owned(), String::from(topology)));
+            }
+            if !session.has_operational_errors()
+                && !session.has_parsing_errors()
+                && !session.has_check_errors()
+                && !session.has_diff()
+            {
+                // A rewritten or otherwise uncertified module proves nothing about its
+                // siblings. Let the authoritative root pass emit any warnings once.
+                format_and_emit_report(session, Input::File(root));
+            } else if has_warnings {
+                session.record_visible_diagnostics();
+                eprintln!(
+                    "{}",
+                    FormatReportFormatterBuilder::new(&report)
+                        .enable_colors(should_print_with_colors(session))
+                        .build()
+                );
+            }
+        }
+        Ok(None) => format_and_emit_report(session, Input::File(root)),
+        Err(message) => {
+            eprintln!("Error writing files: {message}");
+            session.add_operational_error();
+        }
+    }
+    None
 }
 
 fn format_and_emit_report<T: Write>(session: &mut Session<'_, T>, input: Input) {
     match session.format(input) {
         Ok(report) => {
             if report.has_warnings() {
+                session.record_visible_diagnostics();
                 eprintln!(
                     "{}",
                     FormatReportFormatterBuilder::new(&report)

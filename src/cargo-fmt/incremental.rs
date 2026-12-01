@@ -14,15 +14,20 @@ use super::{
     run_rustfmt_with_output, rustfmt_command,
 };
 
-const CACHE_VERSION: u32 = 6;
-const MODULE_MANIFEST_VERSION: u32 = 1;
+const CACHE_VERSION: u32 = 11;
+const MODULE_MANIFEST_VERSION: u32 = 3;
 const MODULE_MANIFEST_SCHEMA: &str = "ohm.rustfmt-files";
 const MODULE_MANIFEST_ENVIRONMENT: &str = "OHM_RUSTFMT_MODULE_MANIFEST";
+const CHANGED_MODULE_ENVIRONMENT: &str = "OHM_RUSTFMT_CHANGED_MODULE";
+const MODULE_TOPOLOGY_ENVIRONMENT: &str = "OHM_RUSTFMT_MODULE_TOPOLOGY";
+const LEAF_CERTIFICATE_SCHEMA: &str = "ohm.rustfmt-leaf";
+const LEAF_CERTIFICATE_VERSION: u32 = 3;
 const ENABLE_ENVIRONMENT: &str = "OHM_INCREMENTAL_FMT";
 const CACHE_ENVIRONMENT: &str = "OHM_INCREMENTAL_FMT_CACHE_DIR";
 const TRACE_ENVIRONMENT: &str = "OHM_INCREMENTAL_FMT_TRACE";
 
 type ModuleGraph = BTreeMap<String, BTreeSet<String>>;
+type LeafGraph = BTreeMap<String, BTreeMap<String, String>>;
 type ProbeGraph = BTreeMap<String, BTreeMap<String, ProbeObservation>>;
 
 /// Versioned proof that a specific invocation formatted every recorded package successfully.
@@ -40,6 +45,7 @@ struct Snapshot {
 #[serde(deny_unknown_fields)]
 struct PackageSnapshot {
     targets: BTreeMap<String, BTreeMap<String, SourceFingerprint>>,
+    leaves: LeafGraph,
     probes: BTreeMap<String, BTreeMap<String, ProbeObservation>>,
 }
 
@@ -106,6 +112,8 @@ struct ProbeObservation {
 struct ModuleManifest {
     schema: String,
     version: u32,
+    #[serde(default)]
+    unchanged: bool,
     roots: Vec<ModuleRoot>,
 }
 
@@ -114,6 +122,7 @@ struct ModuleManifest {
 struct ModuleRoot {
     path: String,
     files: Vec<String>,
+    leaves: BTreeMap<String, String>,
     dependencies: Vec<String>,
     probes: Vec<ModuleProbe>,
 }
@@ -131,7 +140,34 @@ struct ModuleProbe {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Discovery {
     modules: ModuleGraph,
+    leaves: LeafGraph,
     probes: ProbeGraph,
+    unchanged: bool,
+}
+
+/// Identifies a clean, context-preserving formatter run over verified direct leaves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LeafCertificate {
+    schema: String,
+    version: u32,
+    root: String,
+    leaves: Vec<CertifiedLeaf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CertifiedLeaf {
+    leaf: String,
+    topology: String,
+}
+
+/// Preserves the previously verified ownership of a uniquely changed direct child.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChangedLeaf {
+    root: String,
+    path: String,
+    topology: String,
 }
 
 /// Couples the previous successful snapshot with the current filesystem observations.
@@ -157,14 +193,19 @@ fn incremental_formatting_enabled(value: Result<String, env::VarError>) -> bool 
 
 /// Formats only invalidated targets while preserving normal output and fail-closed semantics.
 ///
-/// A successful cache update additionally requires a quiet authoritative second pass and
-/// identical before/after snapshots, preventing concurrent edits from becoming false hits.
+/// Read-only checks and unchanged writes publish their clean authoritative proof immediately;
+/// rewritten sources still require a second pass before updating the cache.
 pub(super) fn format(
     targets: &BTreeSet<Target>,
     arguments: &[String],
     verbosity: Verbosity,
     manifest_path: Option<&Path>,
 ) -> Result<i32, io::Error> {
+    if env::var_os("RUSTFMT_LOG").is_some() {
+        trace("formatting the complete target to preserve formatter logging");
+        return run_rustfmt(targets, arguments, verbosity);
+    }
+
     if verbosity == Verbosity::Verbose || has_observable_emit_mode(arguments) {
         trace("falling back to complete formatting for observable output");
         return run_rustfmt(targets, arguments, verbosity);
@@ -226,21 +267,88 @@ pub(super) fn format(
         trace("falling back to complete formatting for an invalid cache path");
         return run_rustfmt(targets, arguments, verbosity);
     };
+    let changed_leaves = plan
+        .changed_leaves(&changed_roots)
+        .filter(|leaves| env::join_paths(leaves.iter().map(|leaf| Path::new(&leaf.path))).is_ok());
+    let requested_modules = changed_leaves.as_ref().map(|leaves| {
+        leaves
+            .iter()
+            .map(|leaf| (PathBuf::from(&leaf.path), leaf.topology.clone()))
+            .collect::<Vec<_>>()
+    });
+    let batch = changed_leaves
+        .as_ref()
+        .is_some_and(|leaves| leaves.len() > 1);
     let mut output = run_rustfmt_with_output(
         &changed_targets,
         arguments,
         verbosity,
-        RustfmtOutputMode::Inherit,
+        if batch {
+            RustfmtOutputMode::CaptureQuietly
+        } else {
+            RustfmtOutputMode::Inherit
+        },
         Some(cache_directory),
+        requested_modules.as_deref(),
     )?;
     if output.status != SUCCESS {
+        if batch {
+            trace("reformatting the complete target after an unsuccessful leaf batch");
+            return run_rustfmt(&changed_targets, arguments, verbosity);
+        }
         trace("retaining the previous cache after unsuccessful formatting");
         return Ok(output.status);
+    }
+
+    if let Some(leaves) = changed_leaves.as_ref() {
+        if !output.emitted_diagnostics
+            && read_leaf_certificate(&output.module_manifests, leaves).is_ok()
+        {
+            let modules = plan.current.module_graph();
+            let leaf_graph = plan.current.leaf_graph();
+            let probes = plan.current.probe_graph();
+            match Snapshot::capture(
+                targets,
+                arguments,
+                manifest_path,
+                &modules,
+                &leaf_graph,
+                &probes,
+                None,
+            ) {
+                Ok(updated) if updated == plan.current => {
+                    trace(&format!(
+                        "formatted {} unchanged direct leaves",
+                        leaves.len()
+                    ));
+                    if let Err(error) = write_cache(&plan.cache_path, &updated) {
+                        trace(&format!("could not update the formatting cache: {error}"));
+                    }
+                }
+                Ok(_) => {
+                    trace("reformatting the complete target after a concurrent descendant edit");
+                    return run_rustfmt(&changed_targets, arguments, verbosity);
+                }
+                Err(error) => {
+                    trace(&format!(
+                        "reformatting the complete target after unverifiable leaf inputs: {error}"
+                    ));
+                    return run_rustfmt(&changed_targets, arguments, verbosity);
+                }
+            }
+            return Ok(output.status);
+        }
     }
 
     let mut discovered = match read_module_manifests(&output.module_manifests, &changed_targets) {
         Ok(discovered) => discovered,
         Err(error) => {
+            if changed_leaves.is_some() {
+                trace(&format!(
+                    "reformatting the complete target without an authoritative leaf proof: {error}"
+                ));
+                return run_rustfmt(&changed_targets, arguments, verbosity);
+            }
             trace(&format!(
                 "not caching without a complete authoritative module manifest: {error}"
             ));
@@ -267,6 +375,7 @@ pub(super) fn format(
             verbosity,
             RustfmtOutputMode::Inherit,
             Some(cache_directory),
+            None,
         )?;
         if output.status != SUCCESS {
             return Ok(output.status);
@@ -282,16 +391,39 @@ pub(super) fn format(
         };
     }
 
+    let unchanged = discovered.unchanged;
     let mut modules = plan.current.module_graph();
+    let mut leaves = plan.current.leaf_graph();
     let mut probes = plan.current.probe_graph();
     modules.extend(discovered.modules);
+    leaves.extend(discovered.leaves);
     probes.extend(discovered.probes);
     let check_only = arguments.iter().any(|argument| argument == "--check");
-    match Snapshot::capture(targets, arguments, manifest_path, &modules, &probes, None) {
+    match Snapshot::capture(
+        targets,
+        arguments,
+        manifest_path,
+        &modules,
+        &leaves,
+        &probes,
+        None,
+    ) {
         Ok(updated)
-            if plan.can_record(&updated, &changed_roots, check_only)
+            if plan.can_record(&updated, &changed_roots, check_only || unchanged)
                 && updated.probe_graph() == probes =>
         {
+            if check_only || unchanged {
+                if check_only {
+                    trace("caching a clean read-only formatter pass without reverification");
+                } else {
+                    trace("caching an unchanged formatter pass without reverification");
+                }
+                if let Err(error) = write_cache(&plan.cache_path, &updated) {
+                    trace(&format!("could not update the formatting cache: {error}"));
+                }
+                return Ok(output.status);
+            }
+
             let verification =
                 verify_formatted_targets(&changed_targets, arguments, cache_directory)?;
             if verification.emitted_diagnostics {
@@ -312,24 +444,30 @@ pub(super) fn format(
                         return Ok(output.status);
                     }
                 };
-            if !discovery_matches(&verification_discovery, &modules, &probes) {
+            if !discovery_matches(&verification_discovery, &modules, &leaves, &probes) {
                 trace("not caching a module graph changed concurrently with formatting");
                 return Ok(output.status);
             }
 
-            let verified =
-                match Snapshot::capture(targets, arguments, manifest_path, &modules, &probes, None)
-                {
-                    Ok(verified) if verified == updated => verified,
-                    Ok(_) => {
-                        trace("not caching files changed concurrently with formatting");
-                        return Ok(output.status);
-                    }
-                    Err(error) => {
-                        trace(&format!("could not verify formatted files: {error}"));
-                        return Ok(output.status);
-                    }
-                };
+            let verified = match Snapshot::capture(
+                targets,
+                arguments,
+                manifest_path,
+                &modules,
+                &leaves,
+                &probes,
+                None,
+            ) {
+                Ok(verified) if verified == updated => verified,
+                Ok(_) => {
+                    trace("not caching files changed concurrently with formatting");
+                    return Ok(output.status);
+                }
+                Err(error) => {
+                    trace(&format!("could not verify formatted files: {error}"));
+                    return Ok(output.status);
+                }
+            };
 
             if let Err(error) = write_cache(&plan.cache_path, &verified) {
                 trace(&format!("could not update the formatting cache: {error}"));
@@ -340,6 +478,53 @@ pub(super) fn format(
     }
 
     Ok(output.status)
+}
+
+/// Consumes only a regular, exact-root certificate published by the trusted formatter.
+fn read_leaf_certificate(paths: &[PathBuf], selected: &[ChangedLeaf]) -> io::Result<()> {
+    let [path] = paths else {
+        return Err(unsupported(
+            "an incremental leaf needs exactly one certificate",
+        ));
+    };
+    if !fs::symlink_metadata(path)?.file_type().is_file() {
+        return Err(unsupported(
+            "the incremental leaf certificate is not a regular file",
+        ));
+    }
+    let file = File::open(path)?;
+    let certificate: LeafCertificate = serde_json::from_reader(file).map_err(io::Error::other)?;
+    if certificate.schema != LEAF_CERTIFICATE_SCHEMA
+        || certificate.version != LEAF_CERTIFICATE_VERSION
+        || selected.is_empty()
+        || selected.iter().any(|leaf| leaf.root != certificate.root)
+        || certificate.leaves.len() != selected.len()
+        || certificate
+            .leaves
+            .iter()
+            .zip(selected)
+            .any(|(proof, leaf)| {
+                proof.leaf != leaf.path
+                    || proof.topology != leaf.topology
+                    || !valid_topology_digest(&proof.topology)
+                    || !canonical_module_path(&proof.leaf)
+                        .is_ok_and(|canonical| canonical == Path::new(&proof.leaf))
+            })
+        || canonical_module_path(&certificate.root)? != Path::new(&certificate.root)
+    {
+        return Err(unsupported(
+            "the incremental leaf certificate does not match its target",
+        ));
+    }
+    fs::remove_file(path)
+}
+
+/// Accepts only the exact lowercase SHA-256 domain used by the trusted producer.
+fn valid_topology_digest(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
 }
 
 /// Serializes cache discovery, formatting, verification, and publication across processes.
@@ -369,14 +554,23 @@ fn verify_formatted_targets(
         Verbosity::Quiet,
         RustfmtOutputMode::CaptureQuietly,
         Some(manifest_directory),
+        None,
     )
 }
 
 /// Rejects verification graphs whose parsed files or logical resolution probes changed.
-fn discovery_matches(discovered: &Discovery, modules: &ModuleGraph, probes: &ProbeGraph) -> bool {
+fn discovery_matches(
+    discovered: &Discovery,
+    modules: &ModuleGraph,
+    leaves: &LeafGraph,
+    probes: &ProbeGraph,
+) -> bool {
     discovered.modules.len() == discovered.probes.len()
+        && discovered.modules.len() == discovered.leaves.len()
         && discovered.modules.iter().all(|(root, files)| {
-            modules.get(root) == Some(files) && discovered.probes.get(root) == probes.get(root)
+            modules.get(root) == Some(files)
+                && discovered.leaves.get(root) == leaves.get(root)
+                && discovered.probes.get(root) == probes.get(root)
         })
 }
 
@@ -428,17 +622,20 @@ impl Plan {
         if targets.is_empty() {
             return Err(unsupported("there are no formatter targets to cache"));
         }
-        if env::var_os(MODULE_MANIFEST_ENVIRONMENT).is_some() {
+        if env::var_os(MODULE_MANIFEST_ENVIRONMENT).is_some()
+            || env::var_os(CHANGED_MODULE_ENVIRONMENT).is_some()
+            || env::var_os(MODULE_TOPOLOGY_ENVIRONMENT).is_some()
+        {
             return Err(unsupported(
-                "an external module manifest request cannot be cached safely",
+                "an external formatter handoff request cannot be cached safely",
             ));
         }
 
         let invocation = invocation_key(targets, arguments)?;
         let directory = cache_directory(manifest_path)?;
         let cache_path = directory.join(format!("{invocation}.json"));
-        let previous: Option<Snapshot> = match File::open(&cache_path) {
-            Ok(file) => serde_json::from_reader(file).ok(),
+        let previous: Option<Snapshot> = match fs::read(&cache_path) {
+            Ok(contents) => serde_json::from_slice(&contents).ok(),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
         };
@@ -453,11 +650,16 @@ impl Plan {
             .as_ref()
             .map(Snapshot::probe_graph)
             .unwrap_or_default();
+        let leaves = previous
+            .as_ref()
+            .map(Snapshot::leaf_graph)
+            .unwrap_or_default();
         let current = match Snapshot::capture(
             targets,
             arguments,
             manifest_path,
             &modules,
+            &leaves,
             &probes,
             Some(&invocation),
         ) {
@@ -470,6 +672,7 @@ impl Plan {
                     arguments,
                     manifest_path,
                     &ModuleGraph::new(),
+                    &LeafGraph::new(),
                     &ProbeGraph::new(),
                     Some(&invocation),
                 )?
@@ -557,6 +760,64 @@ impl Plan {
         }
     }
 
+    /// Selects verified direct leaves with no alternate owners or source-graph changes.
+    fn changed_leaves(&self, changed_roots: &BTreeSet<&str>) -> Option<Vec<ChangedLeaf>> {
+        if changed_roots.len() != 1 {
+            return None;
+        }
+        let previous = self.previous.as_ref()?;
+        if previous.configuration != self.current.configuration {
+            return None;
+        }
+        let root = (*changed_roots.iter().next()?).to_owned();
+        let (package_path, current_package) = self
+            .current
+            .packages
+            .iter()
+            .find(|(_, package)| package.targets.contains_key(&root))?;
+        let previous_package = previous.packages.get(package_path)?;
+        let previous_sources = previous_package.targets.get(&root)?;
+        let current_sources = current_package.targets.get(&root)?;
+        if previous_sources.len() != current_sources.len()
+            || previous_package.probes.get(&root) != current_package.probes.get(&root)
+            || previous_package.leaves.get(&root) != current_package.leaves.get(&root)
+            || previous_sources.get(&root) != current_sources.get(&root)
+        {
+            return None;
+        }
+
+        let changes = current_sources
+            .iter()
+            .filter(|(path, fingerprint)| previous_sources.get(*path) != Some(*fingerprint))
+            .map(|(path, _)| {
+                if path == &root {
+                    return None;
+                }
+                let topology = previous_package.leaves.get(&root)?.get(path)?.clone();
+                let owners = self
+                    .current
+                    .packages
+                    .values()
+                    .flat_map(|package| package.targets.values())
+                    .filter(|sources| sources.contains_key(path))
+                    .count();
+                (owners == 1).then(|| ChangedLeaf {
+                    root: root.clone(),
+                    path: path.clone(),
+                    topology,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        // Every selected leaf still validates its crate-root context. Avoid
+        // batching when too few untouched siblings remain to repay that work.
+        if changes.is_empty()
+            || (changes.len() > 1 && current_sources.len() < changes.len().saturating_mul(3))
+        {
+            return None;
+        }
+        Some(changes)
+    }
+
     /// Rejects concurrent source/configuration changes while allowing newly discovered configs.
     fn can_record(
         &self,
@@ -586,6 +847,9 @@ impl Plan {
             if package.probes.len() != updated_package.probes.len() {
                 return false;
             }
+            if package.leaves.len() != updated_package.leaves.len() {
+                return false;
+            }
 
             package.targets.iter().all(|(target_path, files)| {
                 let Some(updated_files) = updated_package.targets.get(target_path) else {
@@ -593,6 +857,8 @@ impl Plan {
                 };
                 if !changed_targets.contains(target_path.as_str()) {
                     return files == updated_files
+                        && package.leaves.get(target_path)
+                            == updated_package.leaves.get(target_path)
                         && package.probes.get(target_path)
                             == updated_package.probes.get(target_path);
                 }
@@ -612,6 +878,7 @@ impl Snapshot {
         arguments: &[String],
         manifest_path: Option<&Path>,
         modules: &ModuleGraph,
+        leaves: &LeafGraph,
         probes: &ProbeGraph,
         invocation: Option<&str>,
     ) -> io::Result<Self> {
@@ -632,6 +899,17 @@ impl Snapshot {
                     "an authoritative module graph omits its target root",
                 ));
             }
+            let target_leaves = leaves.get(&target_path).cloned().unwrap_or_default();
+            if target_leaves.contains_key(&target_path)
+                || target_leaves.keys().any(|path| !paths.contains(path))
+                || target_leaves
+                    .values()
+                    .any(|digest| !valid_topology_digest(digest))
+            {
+                return Err(unsupported(
+                    "an authoritative leaf graph escapes its formatter target",
+                ));
+            }
 
             configuration_directories.insert(target.package_root.clone());
             let mut sources = BTreeMap::new();
@@ -640,6 +918,13 @@ impl Snapshot {
                     Entry::Occupied(entry) => *entry.get(),
                     Entry::Vacant(entry) => {
                         let (_, metadata) = canonical_module_file(&path)?;
+                        observed_probes
+                            .entry(path.clone())
+                            .or_insert_with(|| ProbeObservation {
+                                canonical: Some(path.clone()),
+                                exists: true,
+                                is_directory: false,
+                            });
                         *entry.insert(SourceFingerprint::from_metadata(&metadata)?)
                     }
                 };
@@ -664,9 +949,11 @@ impl Snapshot {
                 .entry(package_path)
                 .or_insert_with(|| PackageSnapshot {
                     targets: BTreeMap::new(),
+                    leaves: BTreeMap::new(),
                     probes: BTreeMap::new(),
                 });
             package.targets.insert(target_path.clone(), sources);
+            package.leaves.insert(target_path.clone(), target_leaves);
             package.probes.insert(target_path, target_probes);
         }
 
@@ -723,6 +1010,18 @@ impl Snapshot {
             })
             .collect()
     }
+
+    fn leaf_graph(&self) -> LeafGraph {
+        self.packages
+            .values()
+            .flat_map(|package| {
+                package
+                    .leaves
+                    .iter()
+                    .map(|(target, leaves)| (target.clone(), leaves.clone()))
+            })
+            .collect()
+    }
 }
 
 /// Fingerprints targets, effective settings, the trusted formatter, and its real compiler driver.
@@ -755,9 +1054,7 @@ fn invocation_key(targets: &BTreeSet<Target>, arguments: &[String]) -> io::Resul
     #[cfg(windows)]
     hash_environment(&mut invocation, "PATH")?;
 
-    for argument in arguments {
-        hash_value(&mut invocation, argument);
-    }
+    hash_formatter_arguments(&mut invocation, arguments);
     for target in targets {
         hash_value(&mut invocation, &path_string(&target.path)?);
         hash_value(&mut invocation, &path_string(&target.package_root)?);
@@ -766,6 +1063,18 @@ fn invocation_key(targets: &BTreeSet<Target>, arguments: &[String]) -> io::Resul
     }
 
     Ok(format!("{:x}", invocation.finalize()))
+}
+
+/// Shares successful read/write proofs without conflating any effective formatting options.
+fn hash_formatter_arguments(invocation: &mut Sha256, arguments: &[String]) {
+    let mut skipped_check = false;
+    for argument in arguments {
+        if argument == "--check" && !skipped_check {
+            skipped_check = true;
+        } else {
+            hash_value(invocation, argument);
+        }
+    }
 }
 
 /// Consumes every edition manifest after validating roots, loaded sources, and native probes.
@@ -779,7 +1088,9 @@ fn read_module_manifests(paths: &[PathBuf], targets: &BTreeSet<Target>) -> io::R
         .map(|target| path_string(&target.path))
         .collect::<io::Result<_>>()?;
     let mut roots = ModuleGraph::new();
+    let mut leaf_roots = LeafGraph::new();
     let mut probe_roots = ProbeGraph::new();
+    let mut unchanged = true;
     for path in paths {
         let manifest = read_module_manifest(path);
         let removal = fs::remove_file(path);
@@ -790,6 +1101,7 @@ fn read_module_manifests(paths: &[PathBuf], targets: &BTreeSet<Target>) -> io::R
         {
             return Err(unsupported("rustfmt produced an unknown module manifest"));
         }
+        unchanged &= manifest.unchanged;
 
         for root in manifest.roots {
             if !expected.contains(&root.path) || roots.contains_key(&root.path) {
@@ -800,7 +1112,9 @@ fn read_module_manifests(paths: &[PathBuf], targets: &BTreeSet<Target>) -> io::R
             canonical_module_path(&root.path)?;
             let mut files = BTreeSet::new();
             for path in root.files {
-                canonical_module_path(&path)?;
+                if path != root.path {
+                    canonical_module_path(&path)?;
+                }
                 if !files.insert(path) {
                     return Err(unsupported(
                         "the authoritative module manifest repeats a source file",
@@ -809,7 +1123,9 @@ fn read_module_manifests(paths: &[PathBuf], targets: &BTreeSet<Target>) -> io::R
             }
             let mut dependencies = BTreeSet::new();
             for path in root.dependencies {
-                canonical_module_path(&path)?;
+                if !files.contains(&path) {
+                    canonical_module_path(&path)?;
+                }
                 if !dependencies.insert(path) {
                     return Err(unsupported(
                         "the authoritative module manifest repeats a parsed dependency",
@@ -826,8 +1142,21 @@ fn read_module_manifests(paths: &[PathBuf], targets: &BTreeSet<Target>) -> io::R
                     "the authoritative module manifest omits a formatted dependency",
                 ));
             }
+            let mut leaves = BTreeMap::new();
+            for (path, topology) in root.leaves {
+                if path == root.path
+                    || !files.contains(&path)
+                    || !valid_topology_digest(&topology)
+                    || leaves.insert(path, topology).is_some()
+                {
+                    return Err(unsupported(
+                        "the authoritative module manifest has an invalid leaf",
+                    ));
+                }
+            }
 
             let mut observations = BTreeMap::new();
+            let mut observed_dependencies = BTreeSet::new();
             for probe in root.probes {
                 let expected = ProbeObservation {
                     canonical: probe.canonical,
@@ -846,23 +1175,23 @@ fn read_module_manifests(paths: &[PathBuf], targets: &BTreeSet<Target>) -> io::R
                         "an authoritative source probe changed during formatting",
                     ));
                 }
+                if let Some(canonical) = expected.canonical.as_ref() {
+                    observed_dependencies.insert(canonical.clone());
+                }
                 if observations.insert(probe.path, expected).is_some() {
                     return Err(unsupported(
                         "the authoritative module manifest repeats a resolution probe",
                     ));
                 }
             }
-            if dependencies.iter().any(|dependency| {
-                !observations.values().any(|observation| {
-                    observation.exists && observation.canonical.as_ref() == Some(dependency)
-                })
-            }) {
+            if !dependencies.is_subset(&observed_dependencies) {
                 return Err(unsupported(
                     "the authoritative module manifest omits a loaded source probe",
                 ));
             }
             files.extend(dependencies);
             probe_roots.insert(root.path.clone(), observations);
+            leaf_roots.insert(root.path.clone(), leaves);
             roots.insert(root.path, files);
         }
     }
@@ -875,7 +1204,9 @@ fn read_module_manifests(paths: &[PathBuf], targets: &BTreeSet<Target>) -> io::R
 
     Ok(Discovery {
         modules: roots,
+        leaves: leaf_roots,
         probes: probe_roots,
+        unchanged,
     })
 }
 
@@ -885,8 +1216,10 @@ fn read_module_manifest(path: &Path) -> io::Result<ModuleManifest> {
     if !metadata.file_type().is_file() {
         return Err(unsupported("the module manifest is not a regular file"));
     }
-    let file = File::open(path)?;
-    serde_json::from_reader(file).map_err(io::Error::other)
+    let mut file = File::open(path)?;
+    let mut contents = Vec::new();
+    file.read_to_end(&mut contents)?;
+    serde_json::from_slice(&contents).map_err(io::Error::other)
 }
 
 fn canonical_module_path(path: &str) -> io::Result<PathBuf> {
@@ -1443,18 +1776,24 @@ fn write_cache(path: &Path, snapshot: &Snapshot) -> io::Result<()> {
 
     fs::create_dir_all(parent)?;
     let temporary_path = path.with_extension(format!("{}.tmp", std::process::id()));
-    let file = File::create(&temporary_path)?;
-    serde_json::to_writer(file, snapshot).map_err(io::Error::other)?;
+    let contents = serde_json::to_vec(snapshot).map_err(io::Error::other)?;
+    fs::write(&temporary_path, contents)?;
     fs::rename(temporary_path, path)
 }
 
-/// Conservatively disables caching for output-producing flags and unaudited inline settings.
+/// Conservatively disables caching for explicit file operands, output modes and unaudited settings.
 fn has_observable_emit_mode(arguments: &[String]) -> bool {
+    let check_only = arguments.iter().any(|argument| argument == "--check");
     let mut arguments = arguments.iter();
     while let Some(argument) = arguments.next() {
+        if argument == "--" {
+            // Rustfmt must visit any named files, even if every Cargo target is unchanged.
+            return !arguments.as_slice().is_empty();
+        }
         if matches!(
             argument.as_str(),
-            "--print-config"
+            "--backup"
+                | "--print-config"
                 | "--config-help"
                 | "--help"
                 | "-h"
@@ -1477,13 +1816,21 @@ fn has_observable_emit_mode(arguments: &[String]) -> bool {
                     .any(|flag| matches!(flag, 'v' | 'V' | 'h' | 'l')))
         {
             return true;
+        } else if matches!(
+            argument.as_str(),
+            "--color" | "--config-path" | "--edition" | "--style-edition"
+        ) {
+            // A value named `--check` must not share the proof for the check option.
+            if arguments.next().is_none_or(|value| value == "--check") {
+                return true;
+            }
         } else if argument == "--emit" {
-            if arguments.next().is_none_or(|mode| mode != "files") {
+            if check_only || arguments.next().is_none_or(|mode| mode != "files") {
                 return true;
             }
         } else if argument
             .strip_prefix("--emit=")
-            .is_some_and(|mode| mode != "files")
+            .is_some_and(|mode| check_only || mode != "files")
         {
             return true;
         } else if argument == "--config" {
@@ -1568,6 +1915,7 @@ mod tests {
                         String::from(*package),
                         PackageSnapshot {
                             targets: BTreeMap::from([(root.clone(), files)]),
+                            leaves: BTreeMap::from([(root.clone(), BTreeMap::new())]),
                             probes: BTreeMap::from([(root, BTreeMap::new())]),
                         },
                     )
@@ -1581,6 +1929,15 @@ mod tests {
             cache_path: PathBuf::from("unused-cache.json"),
             previous,
             current,
+        }
+    }
+
+    fn authorize_leaf(snapshot: &mut Snapshot, package: &str, path: &str) {
+        let root = format!("{package}/src/lib.rs");
+        if let Some(package) = snapshot.packages.get_mut(package) {
+            if let Some(leaves) = package.leaves.get_mut(&root) {
+                leaves.insert(String::from(path), format!("{:064x}", 1));
+            }
         }
     }
 
@@ -1728,6 +2085,159 @@ mod tests {
             plan.changed_targets(),
             BTreeSet::from(["/workspace/first/src/lib.rs"])
         );
+    }
+
+    #[test]
+    fn one_authoritative_direct_leaf_uses_its_real_unchanged_root() {
+        let package = "/workspace/first";
+        let leaf = "/workspace/first/src/child.rs";
+        let mut previous = snapshot(&[(
+            package,
+            &[("src/lib.rs", "root"), ("src/child.rs", "before")],
+        )]);
+        let mut current = snapshot(&[(
+            package,
+            &[("src/lib.rs", "root"), ("src/child.rs", "after")],
+        )]);
+        authorize_leaf(&mut previous, package, leaf);
+        authorize_leaf(&mut current, package, leaf);
+        let plan = plan(Some(previous), current);
+
+        assert_eq!(
+            plan.changed_leaves(&plan.changed_targets()),
+            Some(vec![ChangedLeaf {
+                root: String::from("/workspace/first/src/lib.rs"),
+                path: String::from(leaf),
+                topology: format!("{:064x}", 1),
+            }])
+        );
+    }
+
+    #[test]
+    fn multiple_authoritative_direct_leaves_share_one_unchanged_root() {
+        let package = "/workspace/first";
+        let first = "/workspace/first/src/first.rs";
+        let second = "/workspace/first/src/second.rs";
+        let mut previous = snapshot(&[(
+            package,
+            &[
+                ("src/lib.rs", "root"),
+                ("src/first.rs", "before"),
+                ("src/second.rs", "before"),
+                ("src/unchanged_first.rs", "unchanged"),
+                ("src/unchanged_second.rs", "unchanged"),
+                ("src/unchanged_third.rs", "unchanged"),
+            ],
+        )]);
+        let mut current = snapshot(&[(
+            package,
+            &[
+                ("src/lib.rs", "root"),
+                ("src/first.rs", "after"),
+                ("src/second.rs", "after"),
+                ("src/unchanged_first.rs", "unchanged"),
+                ("src/unchanged_second.rs", "unchanged"),
+                ("src/unchanged_third.rs", "unchanged"),
+            ],
+        )]);
+        for leaf in [first, second] {
+            authorize_leaf(&mut previous, package, leaf);
+            authorize_leaf(&mut current, package, leaf);
+        }
+        let plan = plan(Some(previous), current);
+
+        assert_eq!(
+            plan.changed_leaves(&plan.changed_targets()),
+            Some(vec![
+                ChangedLeaf {
+                    root: String::from("/workspace/first/src/lib.rs"),
+                    path: String::from(first),
+                    topology: format!("{:064x}", 1),
+                },
+                ChangedLeaf {
+                    root: String::from("/workspace/first/src/lib.rs"),
+                    path: String::from(second),
+                    topology: format!("{:064x}", 1),
+                },
+            ]),
+        );
+    }
+
+    #[test]
+    fn roots_nested_modules_and_uncertified_edits_never_use_leaf_formatting() {
+        let package = "/workspace/first";
+        let leaf = "/workspace/first/src/child.rs";
+        let mut previous = snapshot(&[(
+            package,
+            &[
+                ("src/lib.rs", "root"),
+                ("src/child.rs", "before"),
+                ("src/sibling.rs", "unchanged"),
+            ],
+        )]);
+        let mut current = previous.clone();
+        if let Some(files) = current
+            .packages
+            .get_mut(package)
+            .and_then(|package| package.targets.get_mut("/workspace/first/src/lib.rs"))
+        {
+            files.insert(String::from(leaf), fingerprint("after"));
+        }
+
+        assert!(
+            plan(Some(previous.clone()), current.clone())
+                .changed_leaves(&BTreeSet::from(["/workspace/first/src/lib.rs"]))
+                .is_none()
+        );
+
+        authorize_leaf(&mut previous, package, leaf);
+        authorize_leaf(&mut current, package, leaf);
+        if let Some(files) = current
+            .packages
+            .get_mut(package)
+            .and_then(|package| package.targets.get_mut("/workspace/first/src/lib.rs"))
+        {
+            files.insert(
+                String::from("/workspace/first/src/sibling.rs"),
+                fingerprint("also-changed"),
+            );
+        }
+        assert!(
+            plan(Some(previous), current)
+                .changed_leaves(&BTreeSet::from(["/workspace/first/src/lib.rs"]))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn shared_leaf_ownership_and_resolution_changes_disable_leaf_formatting() {
+        let leaf = "/workspace/shared.rs";
+        let mut previous = snapshot(&[
+            (
+                "/workspace/first",
+                &[("src/lib.rs", "root"), (leaf, "before")],
+            ),
+            (
+                "/workspace/second",
+                &[("src/lib.rs", "root"), (leaf, "before")],
+            ),
+        ]);
+        let mut current = snapshot(&[
+            (
+                "/workspace/first",
+                &[("src/lib.rs", "root"), (leaf, "after")],
+            ),
+            (
+                "/workspace/second",
+                &[("src/lib.rs", "root"), (leaf, "after")],
+            ),
+        ]);
+        for package in ["/workspace/first", "/workspace/second"] {
+            authorize_leaf(&mut previous, package, leaf);
+            authorize_leaf(&mut current, package, leaf);
+        }
+        let plan = plan(Some(previous), current);
+        assert!(plan.changed_leaves(&plan.changed_targets()).is_none());
     }
 
     #[test]
@@ -1889,15 +2399,23 @@ mod tests {
         )]);
         let discovery = Discovery {
             modules: modules.clone(),
+            leaves: LeafGraph::from([(root.clone(), BTreeMap::new())]),
             probes: probes.clone(),
+            unchanged: true,
         };
-        assert!(discovery_matches(&discovery, &modules, &probes));
+        let leaves = discovery.leaves.clone();
+        assert!(discovery_matches(&discovery, &modules, &leaves, &probes));
 
         let mut changed_modules = discovery.clone();
         if let Some(files) = changed_modules.modules.get_mut(&root) {
             files.insert(String::from("/workspace/first/src/replacement.rs"));
         }
-        assert!(!discovery_matches(&changed_modules, &modules, &probes));
+        assert!(!discovery_matches(
+            &changed_modules,
+            &modules,
+            &leaves,
+            &probes
+        ));
 
         let mut changed_probes = discovery;
         if let Some(observations) = changed_probes.probes.get_mut(&root) {
@@ -1910,7 +2428,12 @@ mod tests {
                 },
             );
         }
-        assert!(!discovery_matches(&changed_probes, &modules, &probes));
+        assert!(!discovery_matches(
+            &changed_probes,
+            &modules,
+            &leaves,
+            &probes
+        ));
     }
 
     #[test]
@@ -2522,9 +3045,11 @@ mod tests {
             &ModuleManifest {
                 schema: String::from(MODULE_MANIFEST_SCHEMA),
                 version: MODULE_MANIFEST_VERSION,
+                unchanged: true,
                 roots: vec![ModuleRoot {
                     path: path_string(&root)?,
                     files: vec![path_string(&root)?, path_string(&generated)?],
+                    leaves: BTreeMap::from([(path_string(&generated)?, format!("{:064x}", 1))]),
                     dependencies: vec![
                         path_string(&root)?,
                         path_string(&generated)?,
@@ -2566,6 +3091,7 @@ mod tests {
             &ModuleManifest {
                 schema: String::from(MODULE_MANIFEST_SCHEMA),
                 version: MODULE_MANIFEST_VERSION,
+                unchanged: true,
                 roots: vec![],
             },
         )?;
@@ -2577,9 +3103,11 @@ mod tests {
             &ModuleManifest {
                 schema: String::from(MODULE_MANIFEST_SCHEMA),
                 version: MODULE_MANIFEST_VERSION,
+                unchanged: true,
                 roots: vec![ModuleRoot {
                     path: path_string(&root)?,
                     files: vec![],
+                    leaves: BTreeMap::new(),
                     dependencies: vec![],
                     probes: vec![],
                 }],
@@ -2593,10 +3121,21 @@ mod tests {
             &ModuleManifest {
                 schema: String::from(MODULE_MANIFEST_SCHEMA),
                 version: MODULE_MANIFEST_VERSION + 1,
+                unchanged: true,
                 roots: vec![],
             },
         )?;
         assert!(read_module_manifests(&[wrong_version], &targets).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_manifests_never_claim_the_formatter_left_sources_unchanged() -> io::Result<()> {
+        let manifest: ModuleManifest =
+            serde_json::from_str(r#"{"schema":"ohm.rustfmt-files","version":3,"roots":[]}"#)
+                .map_err(io::Error::other)?;
+
+        assert!(!manifest.unchanged);
         Ok(())
     }
 
@@ -2615,9 +3154,11 @@ mod tests {
             &ModuleManifest {
                 schema: String::from(MODULE_MANIFEST_SCHEMA),
                 version: MODULE_MANIFEST_VERSION,
+                unchanged: true,
                 roots: vec![ModuleRoot {
                     path: root_path.clone(),
                     files: vec![root_path.clone(), root_path.clone()],
+                    leaves: BTreeMap::new(),
                     dependencies: vec![root_path.clone()],
                     probes: vec![probe(&root)?],
                 }],
@@ -2631,9 +3172,11 @@ mod tests {
             &ModuleManifest {
                 schema: String::from(MODULE_MANIFEST_SCHEMA),
                 version: MODULE_MANIFEST_VERSION,
+                unchanged: true,
                 roots: vec![ModuleRoot {
                     path: root_path.clone(),
                     files: vec![root_path.clone()],
+                    leaves: BTreeMap::new(),
                     dependencies: vec![root_path.clone(), root_path.clone()],
                     probes: vec![probe(&root)?],
                 }],
@@ -2645,6 +3188,7 @@ mod tests {
         let record = ModuleRoot {
             path: root_path.clone(),
             files: vec![root_path.clone()],
+            leaves: BTreeMap::new(),
             dependencies: vec![root_path],
             probes: vec![probe(&root)?],
         };
@@ -2653,6 +3197,7 @@ mod tests {
             &ModuleManifest {
                 schema: String::from(MODULE_MANIFEST_SCHEMA),
                 version: MODULE_MANIFEST_VERSION,
+                unchanged: true,
                 roots: vec![record.clone(), record],
             },
         )?;
@@ -2664,9 +3209,11 @@ mod tests {
             &ModuleManifest {
                 schema: String::from(MODULE_MANIFEST_SCHEMA),
                 version: MODULE_MANIFEST_VERSION,
+                unchanged: true,
                 roots: vec![ModuleRoot {
                     path: path_string(&root)?,
                     files: vec![path_string(&root)?],
+                    leaves: BTreeMap::new(),
                     dependencies: vec![path_string(&root)?],
                     probes: vec![probe(&root)?, probe(&root)?],
                 }],
@@ -2689,9 +3236,11 @@ mod tests {
             &ModuleManifest {
                 schema: String::from(MODULE_MANIFEST_SCHEMA),
                 version: MODULE_MANIFEST_VERSION,
+                unchanged: true,
                 roots: vec![ModuleRoot {
                     path: path_string(&root)?,
                     files: vec![String::from("lib.rs")],
+                    leaves: BTreeMap::new(),
                     dependencies: vec![path_string(&root)?],
                     probes: vec![probe(&root)?],
                 }],
@@ -2716,9 +3265,11 @@ mod tests {
             &ModuleManifest {
                 schema: String::from(MODULE_MANIFEST_SCHEMA),
                 version: MODULE_MANIFEST_VERSION,
+                unchanged: true,
                 roots: vec![ModuleRoot {
                     path: path_string(&root)?,
                     files: vec![path_string(&root)?, path_string(&module)?],
+                    leaves: BTreeMap::new(),
                     dependencies: vec![path_string(&root)?],
                     probes: vec![probe(&root)?],
                 }],
@@ -2742,9 +3293,11 @@ mod tests {
             &ModuleManifest {
                 schema: String::from(MODULE_MANIFEST_SCHEMA),
                 version: MODULE_MANIFEST_VERSION,
+                unchanged: true,
                 roots: vec![ModuleRoot {
                     path: path_string(&root)?,
                     files: vec![path_string(&root)?],
+                    leaves: BTreeMap::new(),
                     dependencies: vec![path_string(&root)?],
                     probes: vec![],
                 }],
@@ -2752,6 +3305,61 @@ mod tests {
         )?;
 
         assert!(read_module_manifests(&[manifest], &targets).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn snapshots_preserve_canonical_sources_and_distinct_resolution_probes() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let package = directory.path().canonicalize()?;
+        let root = package.join("lib.rs");
+        let module = package.join("module.rs");
+        let missing = package.join("missing.rs");
+        let nested = package.join("nested");
+        fs::write(&root, "mod module;")?;
+        fs::write(&module, "pub fn module() {}")?;
+        fs::create_dir(&nested)?;
+
+        let root_path = path_string(&root)?;
+        let module_path = path_string(&module)?;
+        let mut expected = [&root, &module, &missing]
+            .into_iter()
+            .map(|path| {
+                let path = path_string(path)?;
+                Ok((path.clone(), observe_module_probe(&path)?))
+            })
+            .collect::<io::Result<BTreeMap<_, _>>>()?;
+        let logical = path_string(&nested.join("..").join("module.rs"))?;
+        expected.insert(logical.clone(), observe_module_probe(&logical)?);
+
+        #[cfg(unix)]
+        {
+            let alias = package.join("alias.rs");
+            std::os::unix::fs::symlink(&module, &alias)?;
+            let alias = path_string(&alias)?;
+            expected.insert(alias.clone(), observe_module_probe(&alias)?);
+        }
+
+        let snapshot = Snapshot::capture(
+            &BTreeSet::from([target(&root, &package)]),
+            &[],
+            None,
+            &ModuleGraph::from([(
+                root_path.clone(),
+                BTreeSet::from([root_path.clone(), module_path]),
+            )]),
+            &LeafGraph::new(),
+            &ProbeGraph::from([(root_path.clone(), expected.clone())]),
+            Some("canonical-source-probes"),
+        )?;
+
+        assert_eq!(
+            snapshot
+                .packages
+                .get(&path_string(&package)?)
+                .and_then(|package| package.probes.get(&root_path)),
+            Some(&expected),
+        );
         Ok(())
     }
 
@@ -2842,12 +3450,36 @@ mod tests {
     }
 
     #[test]
+    fn check_used_as_an_option_value_requires_full_formatting() {
+        for (option, value) in [
+            ("--color", "always"),
+            ("--style-edition", "2024"),
+            ("--edition", "2024"),
+            ("--config-path", "rustfmt.toml"),
+        ] {
+            assert!(!has_observable_emit_mode(
+                &[option, value, "--check"].map(String::from)
+            ));
+            assert!(has_observable_emit_mode(
+                &[option, "--check", value].map(String::from)
+            ));
+        }
+    }
+
+    #[test]
+    fn file_operands_after_the_option_terminator_require_full_formatting() {
+        assert!(has_observable_emit_mode(&["--".into(), "--check".into()]));
+        assert!(!has_observable_emit_mode(&["--check".into(), "--".into()]));
+    }
+
+    #[test]
     fn stdout_and_json_emit_modes_bypass_the_cache() {
         assert!(has_observable_emit_mode(&[
             String::from("--emit"),
             String::from("stdout"),
         ]));
         assert!(has_observable_emit_mode(&[String::from("--emit=json")]));
+        assert!(has_observable_emit_mode(&[String::from("--backup")]));
         assert!(has_observable_emit_mode(&[String::from("-v")]));
         assert!(has_observable_emit_mode(&[String::from("--v")]));
         assert!(has_observable_emit_mode(&[String::from("--l")]));
@@ -2887,6 +3519,29 @@ mod tests {
             String::from("max_width=100"),
         ]));
         assert!(!has_observable_emit_mode(&[String::from("-q")]));
+    }
+
+    #[test]
+    fn checks_with_explicit_file_emission_bypass_the_cache() {
+        assert!(has_observable_emit_mode(&[
+            String::from("--check"),
+            String::from("--emit"),
+            String::from("files"),
+        ]));
+        assert!(has_observable_emit_mode(&[
+            String::from("--emit"),
+            String::from("files"),
+            String::from("--check"),
+        ]));
+        assert!(has_observable_emit_mode(&[
+            String::from("--check"),
+            String::from("--emit=files"),
+        ]));
+        assert!(!has_observable_emit_mode(&[
+            String::from("--emit"),
+            String::from("files"),
+        ]));
+        assert!(!has_observable_emit_mode(&[String::from("--check")]));
     }
 
     #[test]
@@ -2936,5 +3591,30 @@ mod tests {
             verification_arguments(&[String::from("--check")]),
             vec![String::from("--check")]
         );
+    }
+
+    #[test]
+    fn clean_checks_and_writes_share_only_equivalent_formatter_options() {
+        let identity = |arguments: &[&str]| {
+            let arguments = arguments
+                .iter()
+                .map(|argument| String::from(*argument))
+                .collect::<Vec<_>>();
+            let mut digest = Sha256::new();
+            hash_formatter_arguments(&mut digest, &arguments);
+            digest.finalize()
+        };
+
+        assert_eq!(identity(&[]), identity(&["--check"]));
+        assert_ne!(identity(&["--check"]), identity(&["--check", "--check"]));
+        assert_eq!(
+            identity(&["--config", "imports_granularity=Item"]),
+            identity(&["--config", "imports_granularity=Item", "--check"]),
+        );
+        assert_ne!(
+            identity(&["--config", "imports_granularity=Item"]),
+            identity(&["--config", "imports_granularity=Crate"]),
+        );
+        assert_ne!(identity(&["--emit=files"]), identity(&[]));
     }
 }
