@@ -2,7 +2,8 @@
 
 use std::{borrow::Cow, iter};
 
-use itertools::{Itertools as _, MultiPeek, multipeek};
+use itertools::Itertools as _;
+use memchr::memchr;
 use rustc_span::Span;
 use tracing::{debug, trace};
 
@@ -1147,6 +1148,16 @@ pub(crate) trait FindUncommented {
 
 impl FindUncommented for str {
     fn find_uncommented(&self, pat: &str) -> Option<usize> {
+        // A single UTF-8 byte is ASCII. Before the first slash, the
+        // classifier can only return normal or string characters, both
+        // of which match. Scan from the start as usual if a slash wins.
+        if let [needle] = pat.as_bytes() {
+            let i = memchr::memchr2(*needle, b'/', self.as_bytes())?;
+            if self.as_bytes()[i] != b'/' {
+                return Some(i);
+            }
+        }
+
         let mut needle_iter = pat.chars();
         for (kind, (i, b)) in CharClasses::new(self.char_indices()) {
             match needle_iter.next() {
@@ -1205,7 +1216,8 @@ pub(crate) fn find_comment_end(s: &str) -> Option<usize> {
 
 /// Returns `true` if text contains any comment.
 pub(crate) fn contains_comment(text: &str) -> bool {
-    CharClasses::new(text.chars()).any(|(kind, _)| kind.is_comment())
+    memchr(b'/', text.as_bytes()).is_some()
+        && CharClasses::new(text.chars()).any(|(kind, _)| kind.is_comment())
 }
 
 pub(crate) struct CharClasses<T>
@@ -1213,7 +1225,7 @@ where
     T: Iterator,
     T::Item: RichChar,
 {
-    base: MultiPeek<T>,
+    base: T,
     status: CharClassesStatus,
 }
 
@@ -1345,7 +1357,7 @@ where
 {
     pub(crate) fn new(base: T) -> CharClasses<T> {
         CharClasses {
-            base: multipeek(base),
+            base,
             status: CharClassesStatus::Normal,
         }
     }
@@ -1354,38 +1366,13 @@ where
 /// Returns `true` if the `r` just consumed opens a raw string literal, i.e. the run of
 /// `#`s that follows it ends in a `"`. Peeking a single `#` is not enough to tell a raw
 /// string apart from a raw identifier such as `r#struct`.
-fn is_raw_string_prefix<T>(iter: &mut MultiPeek<T>) -> bool
-where
-    T: Iterator,
-    T::Item: RichChar,
-{
-    while let Some(c) = iter.peek() {
-        match c.get_char() {
-            '#' => continue,
-            '"' => return true,
-            _ => return false,
-        }
-    }
-    false
-}
-
-fn is_raw_string_suffix<T>(iter: &mut MultiPeek<T>, count: u32) -> bool
-where
-    T: Iterator,
-    T::Item: RichChar,
-{
-    for _ in 0..count {
-        match iter.peek() {
-            Some(c) if c.get_char() == '#' => continue,
-            _ => return false,
-        }
-    }
-    true
+fn is_raw_string_prefix(mut chars: impl Iterator<Item = char>) -> bool {
+    chars.find(|&c| c != '#') == Some('"')
 }
 
 impl<T> Iterator for CharClasses<T>
 where
-    T: Iterator,
+    T: Iterator + Clone,
     T::Item: RichChar,
 {
     type Item = (FullCodeCharKind, T::Item);
@@ -1393,6 +1380,9 @@ where
     fn next(&mut self) -> Option<(FullCodeCharKind, T::Item)> {
         let item = self.base.next()?;
         let chr = item.get_char();
+        // Chars and CharIndices are cheap to clone. Advance a second cursor
+        // for lookahead without buffering items or moving the original.
+        let mut ahead = self.base.clone().map(|c| c.get_char());
         let mut char_kind = FullCodeCharKind::Normal;
         self.status = match self.status {
             CharClassesStatus::LitRawString(sharps) => {
@@ -1402,7 +1392,7 @@ where
                         if sharps == 0 {
                             char_kind = FullCodeCharKind::Normal;
                             CharClassesStatus::Normal
-                        } else if is_raw_string_suffix(&mut self.base, sharps) {
+                        } else if (0..sharps).all(|_| ahead.next() == Some('#')) {
                             CharClassesStatus::RawStringSuffix(sharps)
                         } else {
                             CharClassesStatus::LitRawString(sharps)
@@ -1451,44 +1441,27 @@ where
             },
             CharClassesStatus::LitCharEscape => CharClassesStatus::LitChar,
             CharClassesStatus::Normal => match chr {
-                'r' => match self.base.peek().map(RichChar::get_char) {
-                    Some('"') => {
-                        char_kind = FullCodeCharKind::InString;
-                        CharClassesStatus::RawStringPrefix(0)
-                    }
-                    // `r#` opens a raw string only if the `#`s end in a `"`; otherwise
-                    // this is a raw identifier like `r#struct` and stays normal code.
-                    Some('#') if is_raw_string_prefix(&mut self.base) => {
-                        char_kind = FullCodeCharKind::InString;
-                        CharClassesStatus::RawStringPrefix(0)
-                    }
-                    _ => CharClassesStatus::Normal,
-                },
+                'r' if is_raw_string_prefix(ahead.by_ref()) => {
+                    char_kind = FullCodeCharKind::InString;
+                    CharClassesStatus::RawStringPrefix(0)
+                }
                 '"' => {
                     char_kind = FullCodeCharKind::InString;
                     CharClassesStatus::LitString
                 }
                 '\'' => {
-                    // HACK: Work around mut borrow.
-                    match self.base.peek() {
-                        Some(next) if next.get_char() == '\\' => {
-                            self.status = CharClassesStatus::LitChar;
-                            return Some((char_kind, item));
-                        }
-                        _ => (),
-                    }
-
-                    match self.base.peek() {
-                        Some(next) if next.get_char() == '\'' => CharClassesStatus::LitChar,
-                        _ => CharClassesStatus::Normal,
+                    if ahead.next() == Some('\\') || ahead.next() == Some('\'') {
+                        CharClassesStatus::LitChar
+                    } else {
+                        CharClassesStatus::Normal
                     }
                 }
-                '/' => match self.base.peek() {
-                    Some(next) if next.get_char() == '*' => {
+                '/' => match ahead.next() {
+                    Some('*') => {
                         self.status = CharClassesStatus::BlockCommentOpening(1);
                         return Some((FullCodeCharKind::StartComment, item));
                     }
-                    Some(next) if next.get_char() == '/' => {
+                    Some('/') => {
                         self.status = CharClassesStatus::LineComment;
                         return Some((FullCodeCharKind::StartComment, item));
                     }
@@ -1500,7 +1473,7 @@ where
                 char_kind = FullCodeCharKind::InStringCommented;
                 if chr == '"' {
                     CharClassesStatus::BlockComment(deepness)
-                } else if chr == '*' && self.base.peek().map(RichChar::get_char) == Some('/') {
+                } else if chr == '*' && ahead.next() == Some('/') {
                     char_kind = FullCodeCharKind::InComment;
                     CharClassesStatus::BlockCommentClosing(deepness - 1)
                 } else {
@@ -1510,14 +1483,14 @@ where
             CharClassesStatus::BlockComment(deepness) => {
                 assert_ne!(deepness, 0);
                 char_kind = FullCodeCharKind::InComment;
-                match self.base.peek() {
-                    Some(next) if next.get_char() == '/' && chr == '*' => {
+                match chr {
+                    '*' if ahead.next() == Some('/') => {
                         CharClassesStatus::BlockCommentClosing(deepness - 1)
                     }
-                    Some(next) if next.get_char() == '*' && chr == '/' => {
+                    '/' if ahead.next() == Some('*') => {
                         CharClassesStatus::BlockCommentOpening(deepness + 1)
                     }
-                    _ if chr == '"' => CharClassesStatus::StringInBlockComment(deepness),
+                    '"' => CharClassesStatus::StringInBlockComment(deepness),
                     _ => self.status,
                 }
             }
@@ -1776,7 +1749,13 @@ pub(crate) fn recover_comment_removed(
     }
 }
 
-pub(crate) fn filter_normal_code(code: &str) -> String {
+pub(crate) fn filter_normal_code(code: &str) -> Cow<'_, str> {
+    // A comment needs a slash, and LineClasses strips trailing carriage returns.
+    // Without either byte, filtering reproduces the original snippet exactly.
+    if memchr::memchr2(b'/', b'\r', code.as_bytes()).is_none() {
+        return Cow::Borrowed(code);
+    }
+
     let mut buffer = String::with_capacity(code.len());
     LineClasses::new(code).for_each(|(kind, line)| match kind {
         FullCodeCharKind::Normal
@@ -1791,7 +1770,7 @@ pub(crate) fn filter_normal_code(code: &str) -> String {
     if !code.ends_with('\n') && buffer.ends_with('\n') {
         buffer.pop();
     }
-    buffer
+    Cow::Owned(buffer)
 }
 
 /// Returns `true` if the two strings of code have the same payload of comments.
@@ -1801,6 +1780,11 @@ pub(crate) fn filter_normal_code(code: &str) -> String {
 /// - whitespace,
 /// - '*' at the beginning of lines in block comments.
 fn changed_comment_content(orig: &str, new: &str) -> bool {
+    // A slash is required to open a comment. Avoid lexing code that has none.
+    if memchr(b'/', orig.as_bytes()).is_none() && memchr(b'/', new.as_bytes()).is_none() {
+        return false;
+    }
+
     // Cannot write this as a fn since we cannot return types containing closures.
     let code_comment_content = |code| {
         let slices = UngroupedCommentCodeSlices::new(code);
@@ -1888,6 +1872,27 @@ fn remove_comment_header(comment: &str) -> &str {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn lookahead_preserves_literals_and_comment_offsets() {
+        let text = r###"'界' '\'' 'life r#type r##"//"#/*"## /* nested /* λ */ */ //"###;
+        let chars = CharClasses::new(text.chars()).collect::<Vec<_>>();
+        let mut starts = Vec::new();
+        let mut indexed = CharClasses::new(text.char_indices());
+        for ((offset, ch), (kind, actual)) in text.char_indices().zip(&chars) {
+            assert_eq!(*actual, ch);
+            assert_eq!(indexed.next(), Some((*kind, (offset, ch))));
+            if *kind == FullCodeCharKind::StartComment {
+                starts.push(offset);
+            }
+        }
+        assert_eq!(chars.len(), text.chars().count());
+        assert!(indexed.next().is_none());
+        assert_eq!(
+            starts,
+            [text.find("/* nested").unwrap(), text.rfind("//").unwrap()]
+        );
+    }
 
     #[test]
     fn char_classes() {
@@ -2054,9 +2059,25 @@ mod test {
     #[test]
     fn test_contains_comment() {
         assert_eq!(contains_comment("abc"), false);
+        assert_eq!(contains_comment("let ratio = 8 / 2;"), false);
         assert_eq!(contains_comment("abc // qsdf"), true);
         assert_eq!(contains_comment("abc /* kqsdf"), true);
         assert_eq!(contains_comment("abc \" /* */\" qsdf"), false);
+    }
+
+    #[test]
+    fn test_changed_comment_content() {
+        for (orig, new, changed) in [
+            ("let π=1;", "let π = 1;", false),
+            ("let ratio = 8 / 2;", "let ratio = 4;", false),
+            (r#"let s = "/* a */";"#, r#"let s = "// b";"#, false),
+            ("let n = 1; // note", "let n = 1;", true),
+            ("/* note */ let n = 1;", "let n = 1; /* note */", false),
+            ("/* note */", "/* other */", true),
+        ] {
+            assert_eq!(changed_comment_content(orig, new), changed, "{orig:?}");
+            assert_eq!(changed_comment_content(new, orig), changed, "{new:?}");
+        }
     }
 
     #[test]
@@ -2075,6 +2096,12 @@ mod test {
         );
         check("sup // sup", "p", Some(2));
         check("sup", "x", None);
+        check("π( /* ) */", "(", Some(2));
+        check("/* ( */π(", "(", Some(9));
+        check(r#""(" // )"#, "(", Some(1));
+        check(r#""/(" // )"#, "(", Some(2));
+        check("/* / */ /", "/", Some(8));
+        check("aab", "ab", None);
         check(r#"π? /**/ π is nice!"#, r#"π is nice"#, Some(9));
         check("/*sup yo? \n sup*/ sup", "p", Some(20));
         check("hel/*lohello*/lo", "hello", None);
@@ -2085,6 +2112,16 @@ mod test {
         check("/**/abc/* */", "abc", Some(4));
         check("\"/* abc */\"", "abc", Some(4));
         check("\"/* abc", "abc", Some(4));
+    }
+
+    #[test]
+    fn filter_preserves_uncommented_lines_and_normalizes_carriage_returns() {
+        for code in ["", "\n", "let x = 1;\n\n", "r#\"一\n二\"#"] {
+            assert!(matches!(filter_normal_code(code), Cow::Borrowed(s) if s == code));
+        }
+        assert_eq!(filter_normal_code("x\r\ny\r"), "x\ny");
+        assert_eq!(filter_normal_code("x / y"), "x / y");
+        assert_eq!(filter_normal_code("// comment\nx"), "x");
     }
 
     #[test]
