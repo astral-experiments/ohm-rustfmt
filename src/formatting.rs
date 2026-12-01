@@ -30,6 +30,13 @@ mod newline_style;
 pub(crate) type SourceFile = Vec<FileRecord>;
 pub(crate) type FileRecord = (FileName, String);
 
+/// Distinguishes speculative no-op formatting from a driver-authorized leaf write.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirectModuleMode {
+    Unchanged,
+    Rewrite,
+}
+
 impl<'b, T: Write + 'b> Session<'b, T> {
     pub(crate) fn format_input_inner(
         &mut self,
@@ -65,6 +72,7 @@ impl<'b, T: Write + 'b> Session<'b, T> {
         root: &Path,
         leaf: &Path,
         expected_topology: Option<&str>,
+        mode: DirectModuleMode,
     ) -> Result<Option<(FormatReport, String, bool)>, ErrorKind> {
         if !self.config.version_meets_requirement() {
             return Err(ErrorKind::VersionMismatch);
@@ -75,7 +83,8 @@ impl<'b, T: Write + 'b> Session<'b, T> {
 
         rustc_span::create_session_if_not_set_then(self.config.edition().into(), |_| {
             let configuration = self.config.clone();
-            let report = format_leaf_project(root, leaf, expected_topology, &configuration, self)?;
+            let report =
+                format_leaf_project(root, leaf, expected_topology, mode, &configuration, self)?;
             if let Some((report, _, _)) = report.as_ref() {
                 self.errors.add(&report.internal.borrow().1);
             }
@@ -89,30 +98,27 @@ fn format_leaf_project<T: FormatHandler>(
     root: &Path,
     leaf: &Path,
     expected_topology: Option<&str>,
+    mode: DirectModuleMode,
     config: &Config,
     handler: &mut T,
 ) -> Result<Option<(FormatReport, String, bool)>, ErrorKind> {
-    if !preflight_direct_module(root, leaf, expected_topology, config)? {
+    // Keep speculative diagnostics silent until ownership is known. Reuse the
+    // accepted parse so clean leaves do not need a second root/module parse.
+    let mut configuration = config.clone();
+    configuration.set().show_parse_errors(false);
+    let psess = ParseSess::new(&configuration, false)?;
+    let Ok(krate) = Parser::parse_crate(Input::File(root.to_owned()), &psess) else {
+        return Ok(None);
+    };
+    let Ok((attributes, items, span)) =
+        Parser::parse_file_as_module(&psess, leaf, krate.spans.inner_span)
+    else {
+        return Ok(None);
+    };
+    if psess.emitted_diagnostics() {
         return Ok(None);
     }
 
-    let psess = ParseSess::new(config, false)?;
-    let mut report = FormatReport::new();
-    let krate = match Parser::parse_crate(Input::File(root.to_owned()), &psess) {
-        Ok(krate) => krate,
-        Err(_) => {
-            report.add_parsing_error();
-            return Ok(Some((report, String::new(), psess.emitted_diagnostics())));
-        }
-    };
-    let (attributes, items, span) =
-        match Parser::parse_file_as_module(&psess, leaf, krate.spans.inner_span) {
-            Ok(module) => module,
-            Err(_) => {
-                report.add_parsing_error();
-                return Ok(Some((report, String::new(), psess.emitted_diagnostics())));
-            }
-        };
     let module = Module::new(
         span,
         Some(Cow::Owned(ast::ModKind::Unloaded)),
@@ -128,48 +134,17 @@ fn format_leaf_project<T: FormatHandler>(
 
     let root_file = FileName::Real(root.to_owned());
     let leaf_file = FileName::Real(leaf.to_owned());
-    let mut context = FormatContext::new(&krate, report, psess, config, handler);
+    let mut context = FormatContext::new(&krate, FormatReport::new(), psess, config, handler);
     if should_skip_module(config, &context, false, &root_file, &leaf_file, &module) {
         return Ok(None);
     }
 
     context.psess.set_silent_emitter();
-    if !context.format_file(leaf_file, &module, false, true)? {
+    if !context.format_file(leaf_file, &module, false, Some(mode))? {
         return Ok(None);
     }
     let emitted_diagnostics = context.psess.emitted_diagnostics();
     Ok(Some((context.report, topology, emitted_diagnostics)))
-}
-
-/// Checks speculative ownership without writing files or duplicating parser diagnostics.
-fn preflight_direct_module(
-    root: &Path,
-    leaf: &Path,
-    expected_topology: Option<&str>,
-    config: &Config,
-) -> Result<bool, ErrorKind> {
-    let mut configuration = config.clone();
-    configuration.set().show_parse_errors(false);
-    let psess = ParseSess::new(&configuration, false)?;
-    let Ok(krate) = Parser::parse_crate(Input::File(root.to_owned()), &psess) else {
-        return Ok(false);
-    };
-    let Ok((attributes, items, span)) =
-        Parser::parse_file_as_module(&psess, leaf, krate.spans.inner_span)
-    else {
-        return Ok(false);
-    };
-    if psess.emitted_diagnostics() {
-        return Ok(false);
-    }
-
-    let module = Module::new(
-        span,
-        Some(Cow::Owned(ast::ModKind::Unloaded)),
-        Cow::Owned(items),
-        Cow::Owned(attributes),
-    );
-    Ok(direct_root_module_topology(&krate, root, leaf, &module).as_deref() == expected_topology)
 }
 
 /// Requires an unannotated direct declaration with ordinary, unambiguous ownership.
@@ -358,7 +333,7 @@ fn format_project<T: FormatHandler>(
             return echo_back_stdin(context.psess.snippet_provider(module.span).entire_snippet());
         }
         should_emit_verbose(input_is_stdin, config, || println!("Formatting {}", path));
-        context.format_file(path, &module, is_macro_def, false)?;
+        context.format_file(path, &module, is_macro_def, None)?;
     }
     timer = timer.done_formatting();
 
@@ -412,7 +387,7 @@ impl<'a, T: FormatHandler + 'a> FormatContext<'a, T> {
         path: FileName,
         module: &Module<'_>,
         is_macro_def: bool,
-        require_unchanged: bool,
+        direct_mode: Option<DirectModuleMode>,
     ) -> Result<bool, ErrorKind> {
         let snippet_provider = self.psess.snippet_provider(module.span);
         let mut visitor = FmtVisitor::from_psess(
@@ -459,7 +434,7 @@ impl<'a, T: FormatHandler + 'a> FormatContext<'a, T> {
             snippet_provider.entire_snippet(),
         );
 
-        if require_unchanged {
+        if let Some(mode) = direct_mode {
             let errors = &self.report.internal.borrow().1;
             let has_visible_errors = errors.has_operational_errors
                 || errors.has_parsing_errors
@@ -480,7 +455,10 @@ impl<'a, T: FormatHandler + 'a> FormatContext<'a, T> {
                 }
                 FileName::Stdin => false,
             });
-            if has_visible_errors || self.psess.emitted_diagnostics() || !unchanged {
+            if has_visible_errors
+                || self.psess.emitted_diagnostics()
+                || (mode == DirectModuleMode::Unchanged && !unchanged)
+            {
                 return Ok(false);
             }
         }
