@@ -2,7 +2,9 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -16,7 +18,7 @@ use super::{
     run_rustfmt_with_output, rustfmt_command,
 };
 
-const CACHE_VERSION: u32 = 11;
+const CACHE_VERSION: u32 = 13;
 const MODULE_MANIFEST_VERSION: u32 = 3;
 const MODULE_MANIFEST_SCHEMA: &str = "ohm.rustfmt-files";
 const MODULE_MANIFEST_ENVIRONMENT: &str = "OHM_RUSTFMT_MODULE_MANIFEST";
@@ -222,7 +224,7 @@ pub(super) fn format(
         return run_rustfmt(targets, arguments, verbosity);
     }
 
-    let _cache_lock = match lock_cache(manifest_path) {
+    let cache_lock = match lock_cache(manifest_path) {
         Ok(lock) => lock,
         Err(error) => {
             trace(&format!("falling back to complete formatting: {error}"));
@@ -233,6 +235,7 @@ pub(super) fn format(
     let plan = match Plan::prepare(targets, arguments, manifest_path) {
         Ok(plan) => plan,
         Err(error) => {
+            drop(cache_lock);
             trace(&format!("falling back to complete formatting: {error}"));
             return run_rustfmt(targets, arguments, verbosity);
         }
@@ -274,8 +277,13 @@ pub(super) fn format(
         targets.len()
     ));
 
-    let Some(cache_directory) = plan.cache_path.parent() else {
-        trace("falling back to complete formatting for an invalid cache path");
+    // A failed check can return before consuming another edition's manifest.
+    let Some(manifests) = plan
+        .cache_path
+        .parent()
+        .and_then(|directory| tempfile::tempdir_in(directory).ok())
+    else {
+        trace("falling back to complete formatting without a module manifest directory");
         return run_rustfmt(targets, arguments, verbosity);
     };
     let changed_leaves = plan.changed_leaves(&changed_roots);
@@ -297,23 +305,23 @@ pub(super) fn format(
         } else {
             RustfmtOutputMode::Inherit
         },
-        Some(cache_directory),
+        Some(manifests.path()),
         requested_modules.as_deref(),
     )?;
-    if output.status != SUCCESS {
+    if output.status != SUCCESS || output.emitted_diagnostics {
         if batch {
-            trace("reformatting the complete target after an unsuccessful leaf batch");
+            trace(
+                "reformatting the complete target after a leaf batch failed or emitted diagnostics",
+            );
             return run_rustfmt(&changed_targets, arguments, verbosity);
         }
-        trace("retaining the previous cache after unsuccessful formatting");
+        trace("retaining the previous cache after formatter errors or diagnostics");
         return Ok(output.status);
     }
 
-    let leaf_certificate = changed_leaves.as_ref().and_then(|leaves| {
-        (!output.emitted_diagnostics)
-            .then(|| read_leaf_certificate(&output.module_manifests, leaves).ok())
-            .flatten()
-    });
+    let leaf_certificate = changed_leaves
+        .as_ref()
+        .and_then(|leaves| read_leaf_certificate(&output.module_manifests, leaves).ok());
     let rewritten_leaf = leaf_certificate == Some(LeafCertificateKind::Rewritten);
     if let Some(leaves) = changed_leaves.as_ref() {
         if leaf_certificate == Some(LeafCertificateKind::Unchanged) {
@@ -396,10 +404,10 @@ pub(super) fn format(
             arguments,
             verbosity,
             RustfmtOutputMode::Inherit,
-            Some(cache_directory),
+            Some(manifests.path()),
             None,
         )?;
-        if output.status != SUCCESS {
+        if output.status != SUCCESS || output.emitted_diagnostics {
             return Ok(output.status);
         }
         discovered = match read_module_manifests(&output.module_manifests, &changed_targets) {
@@ -440,7 +448,12 @@ pub(super) fn format(
                         changed_leaves.as_deref().unwrap_or_default(),
                     )) =>
         {
-            if !rewritten_leaf && (check_only || unchanged) {
+            let Some(verification_targets) = plan.verification_targets(
+                &updated,
+                !rewritten_leaf && (check_only || unchanged),
+                targets,
+                &changed_targets,
+            ) else {
                 if check_only {
                     trace("caching a clean read-only formatter pass without reverification");
                 } else {
@@ -450,7 +463,7 @@ pub(super) fn format(
                     trace(&format!("could not update the formatting cache: {error}"));
                 }
                 return Ok(output.status);
-            }
+            };
 
             let verification_leaves = if rewritten_leaf {
                 changed_leaves.clone()
@@ -470,9 +483,9 @@ pub(super) fn format(
                 ));
             }
             let verification = verify_formatted_targets(
-                &changed_targets,
+                verification_targets,
                 arguments,
-                cache_directory,
+                manifests.path(),
                 verification_modules.as_deref(),
             )?;
             if verification.emitted_diagnostics {
@@ -496,7 +509,7 @@ pub(super) fn format(
                 }
                 let verification_discovery = match read_module_manifests(
                     &verification.module_manifests,
-                    &changed_targets,
+                    verification_targets,
                 ) {
                     Ok(discovery) => discovery,
                     Err(error) => {
@@ -617,12 +630,46 @@ fn valid_topology_digest(digest: &str) -> bool {
 fn lock_cache(manifest_path: Option<&Path>) -> io::Result<File> {
     let directory = cache_directory(manifest_path)?;
     fs::create_dir_all(&directory)?;
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(directory.join(".lock"))?;
+    lock_cache_file(&directory.join(".lock"))
+}
+
+/// Acquires the cache's own regular lock file without following a link to another inode.
+fn lock_cache_file(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    options
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(not(any(unix, windows)))]
+    if path.is_symlink() {
+        return Err(unsupported("the formatter cache lock is a symbolic link"));
+    }
+
+    let lock = options.open(path)?;
+    let metadata = lock.metadata()?;
+    if !metadata.is_file() {
+        return Err(unsupported(
+            "the formatter cache lock is not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    let links = std::os::unix::fs::MetadataExt::nlink(&metadata);
+    #[cfg(windows)]
+    let links = winapi_util::file::information(&lock)?.number_of_links();
+    #[cfg(any(unix, windows))]
+    if links != 1 {
+        return Err(unsupported(
+            "the formatter cache lock has extra or missing links",
+        ));
+    }
+
     lock.lock()?;
     Ok(lock)
 }
@@ -722,14 +769,7 @@ impl Plan {
         let invocation = invocation_key(targets, arguments)?;
         let directory = cache_directory(manifest_path)?;
         let cache_path = directory.join(format!("{invocation}.json"));
-        let previous: Option<Snapshot> = match fs::read(&cache_path) {
-            Ok(contents) => serde_json::from_slice(&contents).ok(),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error),
-        };
-        let mut previous = previous.filter(|snapshot| {
-            snapshot.version == CACHE_VERSION && snapshot.invocation == invocation
-        });
+        let mut previous = read_cache(&cache_path, &invocation)?;
         let current = match Snapshot::capture_from_snapshot(
             previous.as_ref(),
             targets,
@@ -909,6 +949,21 @@ impl Plan {
             && (updated == &self.current
                 || Self::changed_leaves_between(&self.current, updated, changed_roots)
                     .is_some_and(|changes| changes.iter().all(|leaf| selected.contains(leaf))))
+    }
+
+    /// A newly discovered configuration can affect targets outside the initial formatting pass.
+    fn verification_targets<'a>(
+        &self,
+        updated: &Snapshot,
+        clean: bool,
+        targets: &'a BTreeSet<Target>,
+        changed: &'a BTreeSet<Target>,
+    ) -> Option<&'a BTreeSet<Target>> {
+        if self.current.configuration != updated.configuration {
+            Some(targets)
+        } else {
+            (!clean).then_some(changed)
+        }
     }
 
     /// Rejects concurrent source/configuration changes while allowing newly discovered configs.
@@ -1485,33 +1540,39 @@ fn collect_explicit_configuration(
             continue;
         };
 
-        if path.is_dir() {
-            collect_configuration_file(&path.join("rustfmt.toml"), configuration)?;
-            collect_configuration_file(&path.join(".rustfmt.toml"), configuration)?;
+        let recorded = if path.is_dir() {
+            let visible = collect_configuration_file(&path.join("rustfmt.toml"), configuration)?;
+            let hidden = collect_configuration_file(&path.join(".rustfmt.toml"), configuration)?;
+            visible || hidden
         } else {
             reject_observable_formatter_configuration(&path)?;
-            collect_configuration_file(&path, configuration)?;
+            collect_configuration_file(&path, configuration)?
+        };
+        if !recorded {
+            return Err(unsupported(
+                "explicit configuration requires a regular file",
+            ));
         }
     }
 
     Ok(())
 }
 
-/// Hashes existing settings under their logical names so symlink precedence remains visible.
+/// Records settings under their logical names and reports whether the path is a regular file.
 fn collect_configuration_file(
     path: &Path,
     configuration: &mut BTreeMap<String, String>,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     match fs::metadata(path) {
         Ok(metadata) if metadata.is_file() => {}
-        Ok(_) => return Ok(()),
+        Ok(_) => return Ok(false),
         Err(error)
             if matches!(
                 error.kind(),
                 io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
             ) =>
         {
-            return Ok(());
+            return Ok(false);
         }
         Err(error) => return Err(error),
     }
@@ -1538,7 +1599,7 @@ fn collect_configuration_file(
         let digest = hash_file_contents(&canonical_path)?;
         configuration.insert(key, format!("{canonical}:{digest}"));
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Refuses settings that could make a skipped formatter invocation externally observable.
@@ -1927,6 +1988,42 @@ fn cache_directory(manifest_path: Option<&Path>) -> io::Result<PathBuf> {
     Ok(directory.join("target").join("ohm-rustfmt"))
 }
 
+fn read_cache(path: &Path, invocation: &str) -> io::Result<Option<Snapshot>> {
+    #[derive(Deserialize)]
+    struct SnapshotHeader {
+        version: u32,
+        invocation: String,
+    }
+
+    let mut options = OpenOptions::new();
+    options.read(true);
+    // Opening a FIFO must not wait for a writer while we hold the cache lock.
+    #[cfg(unix)]
+    options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    let mut file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !file.metadata()?.is_file() {
+        return Ok(None);
+    }
+    let mut contents = Vec::new();
+    file.read_to_end(&mut contents)?;
+    // The writer emits the version and hex invocation first. Avoid a second JSON pass
+    // on warm hits, and check other encodings without allocating their package maps.
+    let prefix = format!(r#"{{"version":{CACHE_VERSION},"invocation":"{invocation}","#);
+    if !contents.starts_with(prefix.as_bytes()) {
+        let Ok(header) = serde_json::from_slice::<SnapshotHeader>(&contents) else {
+            return Ok(None);
+        };
+        if header.version != CACHE_VERSION || header.invocation != invocation {
+            return Ok(None);
+        }
+    }
+    Ok(serde_json::from_slice(&contents).ok())
+}
+
 /// Publishes a fully serialized snapshot with an atomic same-directory rename.
 fn write_cache(path: &Path, snapshot: &Snapshot) -> io::Result<()> {
     let Some(parent) = path.parent() else {
@@ -1934,10 +2031,12 @@ fn write_cache(path: &Path, snapshot: &Snapshot) -> io::Result<()> {
     };
 
     fs::create_dir_all(parent)?;
-    let temporary_path = path.with_extension(format!("{}.tmp", std::process::id()));
     let contents = serde_json::to_vec(snapshot).map_err(io::Error::other)?;
-    fs::write(&temporary_path, contents)?;
-    fs::rename(temporary_path, path)
+    // Preserve normal cache-file permissions while exclusively creating the staging file.
+    let mut temporary = tempfile::Builder::new().make_in(parent, |path| File::create_new(path))?;
+    temporary.write_all(&contents)?;
+    temporary.persist(path)?;
+    Ok(())
 }
 
 /// Conservatively disables caching for explicit file operands, output modes and unaudited settings.
@@ -1948,6 +2047,10 @@ fn has_observable_emit_mode(arguments: &[String]) -> bool {
         if argument == "--" {
             // Rustfmt must visit any named files, even if every Cargo target is unchanged.
             return !arguments.as_slice().is_empty();
+        }
+        if !argument.starts_with('-') || argument == "-" {
+            // The snapshot only tracks files discovered from Cargo's targets.
+            return true;
         }
         if matches!(
             argument.as_str(),
@@ -2081,6 +2184,88 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn reads_only_snapshots_for_the_current_version_and_invocation() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("snapshot.json");
+        let mut cached = snapshot(&[]);
+        write_cache(&path, &cached)?;
+        assert_eq!(
+            read_cache(&path, &cached.invocation)?.as_ref(),
+            Some(&cached)
+        );
+        fs::write(&path, serde_json::to_vec_pretty(&cached)?)?;
+        assert_eq!(
+            read_cache(&path, &cached.invocation)?.as_ref(),
+            Some(&cached)
+        );
+        assert!(read_cache(&path, "different invocation")?.is_none());
+        cached.version -= 1;
+        write_cache(&path, &cached)?;
+        assert!(read_cache(&path, &cached.invocation)?.is_none());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_linked_cache_locks() {
+        let directory = tempfile::tempdir().unwrap();
+        let lock = directory.path().join(".lock");
+        let unrelated = directory.path().join("unrelated");
+        std::os::unix::fs::symlink(&unrelated, &lock).unwrap();
+        assert!(lock_cache_file(&lock).is_err());
+        assert!(!unrelated.exists());
+
+        fs::remove_file(&lock).unwrap();
+        fs::write(&unrelated, "shared data").unwrap();
+        fs::hard_link(&unrelated, &lock).unwrap();
+        assert!(lock_cache_file(&lock).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reading_a_snapshot_does_not_wait_for_a_fifo_writer() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let fifo = directory.path().join("snapshot.json");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()?
+                .success()
+        );
+
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(read_cache(&fifo, "test"));
+        });
+        let snapshot = receive
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("reading the snapshot blocked without a FIFO writer")?;
+        assert!(snapshot.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn publishing_a_snapshot_preserves_an_existing_temporary_file() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let cache = directory.path().join("snapshot.json");
+        let source = directory.path().join("source.rs");
+        fs::write(&source, b"fn main() {}\n")?;
+        fs::hard_link(
+            &source,
+            cache.with_extension(format!("{}.tmp", std::process::id())),
+        )?;
+
+        let expected = snapshot(&[]);
+        write_cache(&cache, &expected)?;
+        assert_eq!(fs::read(&source)?, b"fn main() {}\n");
+        assert_eq!(
+            serde_json::from_slice::<Snapshot>(&fs::read(cache)?)?,
+            expected
+        );
+        Ok(())
     }
 
     fn plan(previous: Option<Snapshot>, current: Snapshot) -> Plan {
@@ -2930,6 +3115,27 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn explicit_configuration_requires_a_regular_file() -> io::Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("override.toml");
+        let arguments = [format!("--config-path={}", path.display())];
+        let collect = || collect_explicit_configuration(&arguments, &mut BTreeMap::new());
+
+        symlink("/dev/null", &path)?;
+        assert!(collect().is_err());
+        fs::remove_file(&path)?;
+        assert!(collect().is_err());
+
+        fs::create_dir(&path)?;
+        assert!(collect().is_err());
+        fs::write(path.join(".rustfmt.toml"), "tab_spaces = 2\n")?;
+        collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn configuration_aliases_preserve_precedence_when_swapped() -> io::Result<()> {
         use std::os::unix::fs::symlink;
 
@@ -3389,6 +3595,29 @@ mod tests {
     }
 
     #[test]
+    fn added_configuration_requires_verifying_previously_clean_targets() {
+        let current = snapshot(&[
+            ("/first", &[("lib.rs", "clean")]),
+            ("/second", &[("lib.rs", "changed")]),
+        ]);
+        let mut updated = current.clone();
+        updated
+            .configuration
+            .insert("/first/rustfmt.toml".into(), "new indentation".into());
+        let first = target(Path::new("/first/lib.rs"), Path::new("/first"));
+        let second = target(Path::new("/second/lib.rs"), Path::new("/second"));
+        let targets = BTreeSet::from([first, second.clone()]);
+        let changed = BTreeSet::from([second]);
+        let plan = plan(None, current);
+        for clean in [true, false] {
+            assert_eq!(
+                plan.verification_targets(&updated, clean, &targets, &changed),
+                Some(&targets),
+            );
+        }
+    }
+
+    #[test]
     fn manifest_records_cross_package_and_generated_module_ownership() -> io::Result<()> {
         let directory = tempfile::tempdir()?;
         let package = directory.path().join("package");
@@ -3843,6 +4072,20 @@ mod tests {
         assert!(second.is_directory);
         assert_ne!(first, second);
         Ok(())
+    }
+
+    #[test]
+    fn bare_file_operands_require_full_formatting() {
+        assert!(has_observable_emit_mode(
+            &["--check", "extra.rs"].map(String::from)
+        ));
+        assert!(has_observable_emit_mode(
+            &["extra.rs", "--color", "never"].map(String::from)
+        ));
+        assert!(has_observable_emit_mode(&["-"].map(String::from)));
+        assert!(!has_observable_emit_mode(
+            &["--check", "--color", "never"].map(String::from)
+        ));
     }
 
     #[test]
