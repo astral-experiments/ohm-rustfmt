@@ -262,6 +262,42 @@ fn cargo_fmt_logging_preserves_root_and_sibling_events_after_a_leaf_edit() -> st
 }
 
 #[cfg(unix)]
+#[test]
+fn fallback_formatter_can_lock_the_cache() -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if let Some(path) = env::var_os("OHM_TEST_FALLBACK_LOCK") {
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
+        return file.try_lock().map_err(std::io::Error::other);
+    }
+
+    let directory = tempfile::tempdir()?;
+    let hook = directory.path().join("rustfmt-hook");
+    fs::write(
+        &hook,
+        "#!/bin/sh\nexec \"$OHM_TEST_HARNESS\" --exact fallback_formatter_can_lock_the_cache\n",
+    )?;
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755))?;
+    let output = cargo_fmt_command()
+        .args([
+            "--check",
+            "--manifest-path",
+            "tests/cargo-fmt/source/issue_3164/Cargo.toml",
+        ])
+        .env("RUSTFMT", hook)
+        .env("OHM_INCREMENTAL_FMT", "1")
+        .env("OHM_INCREMENTAL_FMT_CACHE_DIR", directory.path())
+        .env("OHM_TEST_HARNESS", env::current_exe()?)
+        .env("OHM_TEST_FALLBACK_LOCK", directory.path().join(".lock"))
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    Ok(())
+}
+
+#[cfg(unix)]
 fn trusted_formatter_tools(
     package: &Path,
 ) -> std::io::Result<(std::path::PathBuf, std::path::PathBuf)> {
@@ -295,6 +331,38 @@ fn trusted_formatter_tools(
         .join("lib");
     std::os::unix::fs::symlink(&compiler, tools.join("rustc"))?;
     Ok((tools, compiler_libraries))
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_mixed_edition_check_cleans_up_module_manifests() -> std::io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let package = directory.path().canonicalize()?;
+    let (tools, compiler_libraries) = trusted_formatter_tools(&package)?;
+    fs::write(
+        package.join("Cargo.toml"),
+        "[package]\nname = 'mixed'\nversion = '0.1.0'\nedition = '2021'\n\
+         [lib]\npath = 'lib.rs'\n\
+         [[bin]]\nname = 'mixed'\npath = 'main.rs'\nedition = '2024'\n",
+    )?;
+    fs::write(package.join("lib.rs"), "pub fn clean() {}\n")?;
+    fs::write(package.join("main.rs"), "fn main( ) {}\n")?;
+    let cache = package.join("cache");
+    let output = Command::new(tools.join("cargo-fmt"))
+        .arg("--check")
+        .current_dir(&package)
+        .env("OHM_INCREMENTAL_FMT", "1")
+        .env("OHM_INCREMENTAL_FMT_CACHE_DIR", &cache)
+        .env("DYLD_LIBRARY_PATH", &compiler_libraries)
+        .env("LD_LIBRARY_PATH", &compiler_libraries)
+        .env_remove("DYLD_FALLBACK_LIBRARY_PATH")
+        .output()?;
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("main.rs"));
+    for entry in fs::read_dir(cache)? {
+        assert_eq!(entry?.file_name(), ".lock");
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -442,6 +510,17 @@ fn cargo_fmt_caches_clean_checks_without_a_second_formatter_pass() -> std::io::R
             "{error}"
         );
         assert!(!error.contains("cache hit"), "{error}");
+    }
+
+    fs::write(
+        package.join("rustfmt.toml"),
+        "unknown_formatter_key = true\n",
+    )?;
+    for output in [run()?, format()?, run()?] {
+        assert!(output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let warning = "Unknown configuration option `unknown_formatter_key`";
+        assert_eq!(stderr.matches(warning).count(), 1, "{stderr}");
     }
     Ok(())
 }
