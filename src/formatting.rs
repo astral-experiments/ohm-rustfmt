@@ -2,7 +2,6 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::fs;
 use std::io::{self, Write};
 use std::ops::Range;
 use std::path::Path;
@@ -73,7 +72,7 @@ impl<'b, T: Write + 'b> Session<'b, T> {
         leaf: &Path,
         expected_topology: Option<&str>,
         mode: DirectModuleMode,
-    ) -> Result<Option<(FormatReport, String, bool)>, ErrorKind> {
+    ) -> Result<Option<crate::DirectModuleReport>, ErrorKind> {
         if !self.config.version_meets_requirement() {
             return Err(ErrorKind::VersionMismatch);
         }
@@ -85,8 +84,8 @@ impl<'b, T: Write + 'b> Session<'b, T> {
             let configuration = self.config.clone();
             let report =
                 format_leaf_project(root, leaf, expected_topology, mode, &configuration, self)?;
-            if let Some((report, _, _)) = report.as_ref() {
-                self.errors.add(&report.internal.borrow().1);
+            if let Some(result) = report.as_ref() {
+                self.errors.add(&result.report.internal.borrow().1);
             }
             Ok(report)
         })
@@ -101,12 +100,12 @@ fn format_leaf_project<T: FormatHandler>(
     mode: DirectModuleMode,
     config: &Config,
     handler: &mut T,
-) -> Result<Option<(FormatReport, String, bool)>, ErrorKind> {
+) -> Result<Option<crate::DirectModuleReport>, ErrorKind> {
     // Keep speculative diagnostics silent until ownership is known. Reuse the
     // accepted parse so clean leaves do not need a second root/module parse.
     let mut configuration = config.clone();
     configuration.set().show_parse_errors(false);
-    let psess = ParseSess::new(&configuration, false)?;
+    let psess = ParseSess::new(&configuration, true)?;
     let Ok(krate) = Parser::parse_crate(Input::File(root.to_owned()), &psess) else {
         return Ok(None);
     };
@@ -140,11 +139,15 @@ fn format_leaf_project<T: FormatHandler>(
     }
 
     context.psess.set_silent_emitter();
-    if !context.format_file(leaf_file, &module, false, Some(mode))? {
+    let Some(action) = context.format_file(leaf_file, &module, false, Some(mode))? else {
         return Ok(None);
-    }
-    let emitted_diagnostics = context.psess.emitted_diagnostics();
-    Ok(Some((context.report, topology, emitted_diagnostics)))
+    };
+    Ok(Some(crate::DirectModuleReport {
+        rewritten: action == DirectModuleMode::Rewrite,
+        emitted_diagnostics: context.psess.emitted_diagnostics(),
+        probes: context.psess.file_probes(),
+        report: context.report,
+    }))
 }
 
 /// Requires an unannotated direct declaration with ordinary, unambiguous ownership.
@@ -381,14 +384,14 @@ impl<'a, T: FormatHandler + 'a> FormatContext<'a, T> {
         self.psess.ignore_file(path)
     }
 
-    // Formats a single file/module.
+    /// Formats a file and returns the action taken for an accepted direct module.
     fn format_file(
         &mut self,
         path: FileName,
         module: &Module<'_>,
         is_macro_def: bool,
-        direct_mode: Option<DirectModuleMode>,
-    ) -> Result<bool, ErrorKind> {
+        mut direct_mode: Option<DirectModuleMode>,
+    ) -> Result<Option<DirectModuleMode>, ErrorKind> {
         let snippet_provider = self.psess.snippet_provider(module.span);
         let mut visitor = FmtVisitor::from_psess(
             &self.psess,
@@ -450,16 +453,20 @@ impl<'a, T: FormatHandler + 'a> FormatContext<'a, T> {
                 None
             }
             .unwrap_or_else(|| match &path {
-                FileName::Real(path) => {
-                    fs::read_to_string(path).is_ok_and(|original| original == visitor.buffer)
-                }
+                FileName::Real(path) => self
+                    .psess
+                    .read_source(path)
+                    .is_ok_and(|original| original == visitor.buffer),
                 FileName::Stdin => false,
             });
             if has_visible_errors
                 || self.psess.emitted_diagnostics()
                 || (mode == DirectModuleMode::Unchanged && !unchanged)
             {
-                return Ok(false);
+                return Ok(None);
+            }
+            if unchanged {
+                direct_mode = Some(DirectModuleMode::Unchanged);
             }
         }
 
@@ -475,7 +482,7 @@ impl<'a, T: FormatHandler + 'a> FormatContext<'a, T> {
             visitor.buffer.to_owned(),
             &mut self.report,
         )?;
-        Ok(true)
+        Ok(direct_mode)
     }
 }
 
@@ -555,6 +562,10 @@ impl<'b, T: Write + 'b> FormatHandler for Session<'b, T> {
                     return Err(io::Error::new(e.kind(), err_msg).into());
                 }
                 _ => {}
+            }
+            // Comparing line endings may read a source again after we recorded the graph.
+            if !psess.probes_complete() {
+                self.module_graph = None;
             }
             self.rewritten_sources |= !unchanged;
         }
