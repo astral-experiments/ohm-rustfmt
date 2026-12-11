@@ -15,8 +15,8 @@ use sha2::{Digest, Sha256};
 use crate::path_utils::{SourceFingerprint, canonicalize, canonicalize_with_metadata};
 
 use super::{
-    RustfmtOutput, RustfmtOutputMode, SUCCESS, Target, Verbosity, run_rustfmt,
-    run_rustfmt_with_output, rustfmt_command,
+    RustfmtOutput, RustfmtOutputMode, SUCCESS, Target, Verbosity, has_rustfmt_check, run_rustfmt,
+    run_rustfmt_with_output, rustfmt_command, rustfmt_options,
 };
 
 const CACHE_VERSION: u32 = 23;
@@ -290,7 +290,7 @@ pub(super) fn format(
     let batch = changed_leaves
         .as_ref()
         .is_some_and(|leaves| leaves.len() > 1);
-    let check_only = arguments.iter().any(|argument| argument == "--check");
+    let check_only = has_rustfmt_check(arguments);
     let partial_write = !check_only && changed_targets.len() < targets.len();
     let reformat_all = || {
         trace("reformatting all targets after a write changed a skipped source");
@@ -810,19 +810,17 @@ fn discovers_new_shared_owner(
 /// Normalizes file-emission options before appending the otherwise incompatible `--check`.
 fn verification_arguments(arguments: &[String]) -> Vec<String> {
     let mut normalized = Vec::with_capacity(arguments.len() + 1);
-    let mut arguments = arguments.iter();
-    while let Some(argument) = arguments.next() {
-        if argument == "--emit" {
-            if let Some(mode) = arguments.next().filter(|mode| mode.as_str() != "files") {
-                normalized.push(argument.clone());
-                normalized.push(mode.clone());
-            }
-        } else if argument != "--emit=files" {
-            normalized.push(argument.clone());
+    for (argument, values) in rustfmt_options(arguments) {
+        if argument == "--emit=files"
+            || (argument == "--emit" && values.first().is_some_and(|mode| mode == "files"))
+        {
+            continue;
         }
+        normalized.push(argument.to_owned());
+        normalized.extend_from_slice(values);
     }
 
-    if !normalized.iter().any(|argument| argument == "--check") {
+    if !has_rustfmt_check(&normalized) {
         normalized.push(String::from("--check"));
     }
     normalized
@@ -1558,11 +1556,14 @@ fn invocation_key(targets: &BTreeSet<Target>, arguments: &[String]) -> io::Resul
 /// Shares successful read/write proofs without conflating any effective formatting options.
 fn hash_formatter_arguments(invocation: &mut Sha256, arguments: &[String]) {
     let mut skipped_check = false;
-    for argument in arguments {
+    for (argument, values) in rustfmt_options(arguments) {
         if argument == "--check" && !skipped_check {
             skipped_check = true;
         } else {
             hash_value(invocation, argument);
+        }
+        for value in values {
+            hash_value(invocation, value);
         }
     }
 }
@@ -1811,17 +1812,12 @@ fn collect_global_configuration(configuration: &mut BTreeMap<String, String>) ->
 
 /// Reads the config path operands in the order supplied to rustfmt.
 fn explicit_configuration_paths(arguments: &[String]) -> impl Iterator<Item = &Path> {
-    let mut arguments = arguments.iter();
-    std::iter::from_fn(move || {
-        while let Some(arg) = arguments.next() {
-            if arg == "--config-path" {
-                return arguments.next().map(Path::new);
-            }
-            if let Some(path) = arg.strip_prefix("--config-path=") {
-                return Some(Path::new(path));
-            }
+    rustfmt_options(arguments).filter_map(|(argument, values)| {
+        if argument == "--config-path" {
+            values.first().map(Path::new)
+        } else {
+            argument.strip_prefix("--config-path=").map(Path::new)
         }
-        None
     })
 }
 
@@ -2350,19 +2346,18 @@ fn write_cache(path: &Path, snapshot: &Snapshot) -> io::Result<()> {
 
 /// Conservatively disables caching for explicit file operands, output modes and unaudited settings.
 fn has_observable_emit_mode(arguments: &[String]) -> bool {
-    let check_only = arguments.iter().any(|argument| argument == "--check");
-    let mut arguments = arguments.iter();
-    while let Some(argument) = arguments.next() {
+    let check_only = has_rustfmt_check(arguments);
+    for (argument, values) in rustfmt_options(arguments) {
         if argument == "--" {
             // Rustfmt must visit any named files, even if every Cargo target is unchanged.
-            return !arguments.as_slice().is_empty();
+            return !values.is_empty();
         }
         if !argument.starts_with('-') || argument == "-" {
             // The snapshot only tracks files discovered from Cargo's targets.
             return true;
         }
         if matches!(
-            argument.as_str(),
+            argument,
             "--backup"
                 | "--print-config"
                 | "--config-help"
@@ -2388,15 +2383,15 @@ fn has_observable_emit_mode(arguments: &[String]) -> bool {
         {
             return true;
         } else if matches!(
-            argument.as_str(),
+            argument,
             "--color" | "--config-path" | "--edition" | "--style-edition"
         ) {
             // A value named `--check` must not share the proof for the check option.
-            if arguments.next().is_none_or(|value| value == "--check") {
+            if values.first().is_none_or(|value| value == "--check") {
                 return true;
             }
         } else if argument == "--emit" {
-            if check_only || arguments.next().is_none_or(|mode| mode != "files") {
+            if check_only || values.first().is_none_or(|mode| mode != "files") {
                 return true;
             }
         } else if argument
@@ -2405,8 +2400,8 @@ fn has_observable_emit_mode(arguments: &[String]) -> bool {
         {
             return true;
         } else if argument == "--config" {
-            if arguments
-                .next()
+            if values
+                .first()
                 .is_none_or(|configuration| !is_safe_inline_configuration(configuration))
             {
                 return true;
@@ -4800,6 +4795,10 @@ mod tests {
             digest.finalize()
         };
 
+        assert_ne!(
+            identity(&["--config-path", "--check"]),
+            identity(&["--config-path"]),
+        );
         assert_eq!(identity(&[]), identity(&["--check"]));
         assert_ne!(identity(&["--check"]), identity(&["--check", "--check"]));
         assert_eq!(
