@@ -15,8 +15,8 @@ use sha2::{Digest, Sha256};
 use crate::path_utils::{SourceFingerprint, canonicalize, canonicalize_with_metadata};
 
 use super::{
-    RustfmtOutput, RustfmtOutputMode, SUCCESS, Target, Verbosity, has_rustfmt_check, run_rustfmt,
-    run_rustfmt_with_output, rustfmt_command, rustfmt_options,
+    RustfmtOutput, RustfmtOutputMode, SUCCESS, Target, Verbosity, add_rustfmt_options,
+    has_rustfmt_check, run_rustfmt, run_rustfmt_with_output, rustfmt_command, rustfmt_options,
 };
 
 const CACHE_VERSION: u32 = 23;
@@ -807,7 +807,7 @@ fn discovers_new_shared_owner(
     })
 }
 
-/// Normalizes file-emission options before appending the otherwise incompatible `--check`.
+/// Normalizes file-emission options before inserting the otherwise incompatible `--check`.
 fn verification_arguments(arguments: &[String]) -> Vec<String> {
     let mut normalized = Vec::with_capacity(arguments.len() + 1);
     for (argument, values) in rustfmt_options(arguments) {
@@ -821,7 +821,7 @@ fn verification_arguments(arguments: &[String]) -> Vec<String> {
     }
 
     if !has_rustfmt_check(&normalized) {
-        normalized.push(String::from("--check"));
+        add_rustfmt_options(&mut normalized, &["--check"]);
     }
     normalized
 }
@@ -4769,6 +4769,10 @@ mod tests {
 
     #[test]
     fn verification_removes_explicit_file_emission_before_checking() {
+        assert_eq!(
+            verification_arguments(&[String::from("--emit=files"), String::from("--")]),
+            ["--check", "--"]
+        );
         assert_eq!(
             verification_arguments(&[String::from("--emit"), String::from("files")]),
             vec![String::from("--check")]
