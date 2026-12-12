@@ -425,6 +425,8 @@ pub(crate) fn format_expr(
             }
         }
         ast::ExprKind::Underscore => Ok("_".to_owned()),
+        #[cfg(ohm_string_table)]
+        ast::ExprKind::StringTable { .. } => Err(RewriteError::Unknown),
         ast::ExprKind::FormatArgs(..)
         | ast::ExprKind::Type(..)
         | ast::ExprKind::IncludedBytes(..)
