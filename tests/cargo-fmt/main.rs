@@ -987,6 +987,23 @@ fn a_removed_module_does_not_permanently_disable_caching() -> std::io::Result<()
 
 #[cfg(unix)]
 #[test]
+fn a_signaled_formatter_is_not_a_successful_version_request() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let formatter = dir.path().join("rustfmt");
+    fs::write(&formatter, "#!/bin/sh\nkill -TERM $$\n").unwrap();
+    fs::set_permissions(&formatter, fs::Permissions::from_mode(0o700)).unwrap();
+    let status = cargo_fmt_command()
+        .env("RUSTFMT", &formatter)
+        .args(["fmt", "--version"])
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(1));
+}
+
+#[cfg(unix)]
+#[test]
 fn a_signaled_formatter_is_not_a_successful_check() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(
